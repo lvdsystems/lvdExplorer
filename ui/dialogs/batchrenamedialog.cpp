@@ -1,5 +1,7 @@
 #include "ui/dialogs/batchrenamedialog.h"
 
+#include "ui/undo/undomanager.h"
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -32,9 +34,10 @@ BatchRenameDialog::BatchRenameDialog(const QStringList &paths, QWidget *parent)
     // Pattern mode page
     auto *patternPage = new QWidget(this);
     m_patternEdit = new QLineEdit(patternPage);
-    m_patternEdit->setText(QStringLiteral("{name}"));
+    m_patternEdit->setText(QStringLiteral("{name}.{ext}"));
     m_startNumberSpin = new QSpinBox(patternPage);
     m_startNumberSpin->setRange(0, 999999);
+    m_startNumberSpin->setValue(1);
     auto *patternForm = new QFormLayout(patternPage);
     patternForm->addRow(tr("Pattern:"), m_patternEdit);
     patternForm->addRow(tr("Start number:"), m_startNumberSpin);
@@ -70,15 +73,19 @@ BatchRenameDialog::BatchRenameDialog(const QStringList &paths, QWidget *parent)
     m_previewTable->setSelectionMode(QAbstractItemView::NoSelection);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
-    auto *applyButton = buttons->addButton(tr("Apply"), QDialogButtonBox::AcceptRole);
+    m_applyButton = buttons->addButton(tr("Apply"), QDialogButtonBox::AcceptRole);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
-    connect(applyButton, &QPushButton::clicked, this, &BatchRenameDialog::apply);
+    connect(m_applyButton, &QPushButton::clicked, this, &BatchRenameDialog::apply);
+
+    m_problemLabel = new QLabel(this);
+    m_problemLabel->setWordWrap(true);
 
     auto *layout = new QVBoxLayout(this);
     layout->addWidget(m_modeCombo);
     layout->addWidget(stack);
     layout->addWidget(new QLabel(tr("Preview:"), this));
     layout->addWidget(m_previewTable, 1);
+    layout->addWidget(m_problemLabel);
     layout->addWidget(buttons);
 
     connect(m_modeCombo, &QComboBox::currentIndexChanged, this, &BatchRenameDialog::updatePreview);
@@ -92,84 +99,93 @@ BatchRenameDialog::BatchRenameDialog(const QStringList &paths, QWidget *parent)
     updatePreview();
 }
 
-QString BatchRenameDialog::computeNewName(int index, const QFileInfo &info) const
+BatchRename::Options BatchRenameDialog::currentOptions() const
 {
-    if (m_modeCombo->currentIndex() == 0) {
-        QString result = m_patternEdit->text();
-        result.replace(QStringLiteral("{name}"), info.completeBaseName());
-        result.replace(QStringLiteral("{ext}"), info.suffix());
-
-        static const QRegularExpression counterRe(QStringLiteral("\\{n(?::(\\d+))?\\}"));
-        QRegularExpressionMatch match;
-        while ((match = counterRe.match(result)).hasMatch()) {
-            const int width = match.captured(1).isEmpty() ? 1 : match.captured(1).toInt();
-            const QString number = QString::number(index + m_startNumberSpin->value()).rightJustified(width, QLatin1Char('0'));
-            result.replace(match.capturedStart(), match.capturedLength(), number);
-        }
-        return result;
-    }
-
-    const QString find = m_findEdit->text();
-    QString base = info.completeBaseName();
-    if (!find.isEmpty()) {
-        const Qt::CaseSensitivity caseSensitivity =
-            m_caseSensitiveCheck->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
-        if (m_regexCheck->isChecked()) {
-            QRegularExpression re(find,
-                m_caseSensitiveCheck->isChecked() ? QRegularExpression::NoPatternOption
-                                                   : QRegularExpression::CaseInsensitiveOption);
-            base.replace(re, m_replaceEdit->text());
-        } else {
-            base.replace(find, m_replaceEdit->text(), caseSensitivity);
-        }
-    }
-    return info.suffix().isEmpty() ? base : base + QLatin1Char('.') + info.suffix();
+    BatchRename::Options options;
+    options.mode = m_modeCombo->currentIndex() == 0 ? BatchRename::Options::Mode::Pattern
+                                                    : BatchRename::Options::Mode::FindReplace;
+    options.pattern = m_patternEdit->text();
+    options.startNumber = m_startNumberSpin->value();
+    options.find = m_findEdit->text();
+    options.replace = m_replaceEdit->text();
+    options.regex = m_regexCheck->isChecked();
+    options.caseSensitive = m_caseSensitiveCheck->isChecked();
+    return options;
 }
 
 void BatchRenameDialog::updatePreview()
 {
-    m_previewTable->setRowCount(m_paths.size());
-    for (int i = 0; i < m_paths.size(); ++i) {
-        const QFileInfo info(m_paths.at(i));
-        const QString newName = computeNewName(i, info);
+    m_plan = BatchRename::plan(m_paths, currentOptions());
 
-        auto *originalItem = new QTableWidgetItem(info.fileName());
-        auto *newItem = new QTableWidgetItem(newName);
-        if (newName.isEmpty() || newName.contains(QLatin1Char('/')) || newName.contains(QLatin1Char('\\')))
+    int invalid = 0;
+    int duplicates = 0;
+    int existing = 0;
+    m_previewTable->setRowCount(m_plan.size());
+    for (int i = 0; i < m_plan.size(); ++i) {
+        const BatchRename::Item &item = m_plan.at(i);
+        auto *originalItem = new QTableWidgetItem(QFileInfo(item.sourcePath).fileName());
+        auto *newItem = new QTableWidgetItem(item.newName);
+
+        switch (item.status) {
+        case BatchRename::Status::InvalidName:
+            ++invalid;
+            newItem->setToolTip(tr("Not a valid file name."));
+            break;
+        case BatchRename::Status::Duplicate:
+            ++duplicates;
+            newItem->setToolTip(tr("Another item in this batch would get the same name."));
+            break;
+        case BatchRename::Status::TargetExists:
+            ++existing;
+            newItem->setToolTip(tr("An item with this name already exists in the folder."));
+            break;
+        case BatchRename::Status::Unchanged:
+            newItem->setForeground(palette().color(QPalette::Disabled, QPalette::Text));
+            break;
+        case BatchRename::Status::Ok:
+            break;
+        }
+        if (!newItem->toolTip().isEmpty())
             newItem->setForeground(Qt::red);
 
         m_previewTable->setItem(i, 0, originalItem);
         m_previewTable->setItem(i, 1, newItem);
     }
+
+    QStringList problems;
+    if (invalid > 0)
+        problems.append(tr("%n invalid name(s)", nullptr, invalid));
+    if (duplicates > 0)
+        problems.append(tr("%n duplicate name(s)", nullptr, duplicates));
+    if (existing > 0)
+        problems.append(tr("%n name(s) already taken", nullptr, existing));
+    m_problemLabel->setText(problems.isEmpty() ? QString() : tr("Cannot apply: %1.").arg(problems.join(QStringLiteral(", "))));
+    m_problemLabel->setVisible(!problems.isEmpty());
+    m_applyButton->setEnabled(BatchRename::canApply(m_plan));
 }
 
 void BatchRenameDialog::apply()
 {
-    QStringList failed;
-    bool anySucceeded = false;
-
-    for (int i = 0; i < m_paths.size(); ++i) {
-        const QFileInfo info(m_paths.at(i));
-        const QString newName = computeNewName(i, info);
-
-        if (newName.isEmpty() || newName.contains(QLatin1Char('/')) || newName.contains(QLatin1Char('\\'))
-            || newName == info.fileName())
-            continue;
-
-        const QString newPath = info.absoluteDir().filePath(newName);
-        QDir dir;
-        if (dir.rename(info.absoluteFilePath(), newPath))
-            anySucceeded = true;
-        else
-            failed.append(info.fileName());
+    // Planned again right before applying: the folder may have changed
+    // since the preview was last drawn.
+    m_plan = BatchRename::plan(m_paths, currentOptions());
+    if (!BatchRename::canApply(m_plan)) {
+        updatePreview();
+        return;
     }
+
+    QStringList failed;
+    QStringList renamedFrom;
+    QStringList renamedTo;
+    const int renamedCount = BatchRename::apply(m_plan, &failed, &renamedFrom, &renamedTo);
+    UndoManager::instance().record(UndoManager::Kind::Rename, renamedFrom, renamedTo);
 
     if (!failed.isEmpty()) {
         QMessageBox::warning(this, tr("Batch Rename"),
             tr("Could not rename the following items:\n%1").arg(failed.join(QLatin1Char('\n'))));
     }
 
-    if (anySucceeded)
+    if (renamedCount > 0)
         emit renamed();
 
     accept();

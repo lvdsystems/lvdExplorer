@@ -1,5 +1,7 @@
 #include "core/fsmodel/foldersizetask.h"
 
+#include "core/ops/fsutil.h"
+
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
@@ -21,7 +23,7 @@ void FolderSizeTask::run()
     // A subfolder QDirIterator can't read (permissions) is silently
     // skipped, same as every other recursive walk in this codebase --
     // matches what Explorer/du do too.
-    QDirIterator it(m_folderPath, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    QDirIterator it(m_folderPath, FsUtil::kAllFiles, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         if (m_cancelled->loadRelaxed() != 0)
             return; // cancelled -- no result emitted for an abandoned computation

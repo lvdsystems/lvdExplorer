@@ -17,6 +17,9 @@ private slots:
     void wildcardFilterMatchesWholeName();
     void folderSizesAreOffByDefaultAndComputeOnDemand();
     void folderSizesAreClearedWhenDisabled();
+    void refreshAppliesDifferencesWithoutResetting();
+    void hiddenEntriesFollowShowHidden();
+    void invalidRegexFilterReportsAnError();
 };
 
 void FileSystemModelTest::rowsAreDragAndDropEnabled()
@@ -203,6 +206,88 @@ void FileSystemModelTest::folderSizesAreClearedWhenDisabled()
     model.setCalculateFolderSizes(false);
     QCOMPARE(model.sizeOf(nameIndex), qint64(-1));
     QCOMPARE(model.data(model.index(0, FileSystemModel::SizeColumn)).toString(), QString());
+}
+
+void FileSystemModelTest::refreshAppliesDifferencesWithoutResetting()
+{
+    // A refresh used to reset the whole model, which threw away the view's
+    // scroll position and selection every time anything changed. It must
+    // now add, remove and update rows in place.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    for (const QString &name : {QStringLiteral("a.txt"), QStringLiteral("b.txt"), QStringLiteral("c.txt")}) {
+        QFile file(dir.filePath(name));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+    }
+
+    FileSystemModel model;
+    QSignalSpy finishedSpy(&model, &FileSystemModel::scanFinished);
+    model.setRootPath(dir.path());
+    QVERIFY(finishedSpy.wait(5000));
+    QCOMPARE(model.rowCount(), 3);
+
+    // A persistent index is what a view's selection is made of.
+    const QPersistentModelIndex keptRow(model.index(1, FileSystemModel::NameColumn));
+    QCOMPARE(keptRow.data().toString(), QStringLiteral("b.txt"));
+
+    QSignalSpy resetSpy(&model, &FileSystemModel::modelReset);
+    QVERIFY(QFile::remove(dir.filePath(QStringLiteral("a.txt"))));
+    QFile added(dir.filePath(QStringLiteral("d.txt")));
+    QVERIFY(added.open(QIODevice::WriteOnly));
+    added.close();
+
+    finishedSpy.clear();
+    model.refresh();
+    QVERIFY(finishedSpy.wait(5000));
+
+    QCOMPARE(resetSpy.count(), 0);
+    QCOMPARE(model.rowCount(), 3);
+    QStringList names;
+    for (int row = 0; row < model.rowCount(); ++row)
+        names << model.index(row, FileSystemModel::NameColumn).data().toString();
+    QCOMPARE(names, (QStringList{QStringLiteral("b.txt"), QStringLiteral("c.txt"), QStringLiteral("d.txt")}));
+    // The row that was selected is still the same file, at its new position.
+    QVERIFY(keptRow.isValid());
+    QCOMPARE(keptRow.data().toString(), QStringLiteral("b.txt"));
+    QCOMPARE(keptRow.row(), 0);
+}
+
+void FileSystemModelTest::hiddenEntriesFollowShowHidden()
+{
+#ifdef Q_OS_WIN
+    QSKIP("Hidden on Windows is a file attribute; covered by the OpsEngine tests' makeHidden().");
+#else
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    for (const QString &name : {QStringLiteral("visible.txt"), QStringLiteral(".hidden")}) {
+        QFile file(dir.filePath(name));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+    }
+
+    FileSystemModel model;
+    QSignalSpy finishedSpy(&model, &FileSystemModel::scanFinished);
+    model.setRootPath(dir.path());
+    QVERIFY(finishedSpy.wait(5000));
+    QCOMPARE(model.rowCount(), 1);
+
+    model.setShowHidden(true);
+    QVERIFY(finishedSpy.wait(5000));
+    QCOMPARE(model.rowCount(), 2);
+#endif
+}
+
+void FileSystemModelTest::invalidRegexFilterReportsAnError()
+{
+    FileSystemModel model;
+    model.setFilterMode(FileSystemModel::FilterMode::Regex);
+    model.setFilterText(QStringLiteral("a(b"));
+    QVERIFY(!model.filterError().isEmpty());
+    model.setFilterText(QStringLiteral("a.b"));
+    QVERIFY(model.filterError().isEmpty());
+    // Not an error in the other modes, whatever the text.
+    model.setFilterMode(FileSystemModel::FilterMode::Substring);
+    model.setFilterText(QStringLiteral("a(b"));
+    QVERIFY(model.filterError().isEmpty());
 }
 
 QTEST_MAIN(FileSystemModelTest)

@@ -4,11 +4,18 @@
 #include "core/fsmodel/archivescantask.h"
 #include "core/fsmodel/foldersizetask.h"
 
+#include "core/ops/fsutil.h"
+
+#include <QColor>
 #include <QDir>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
+#include <QGuiApplication>
+#include <QHash>
+#include <QPalette>
 #include <QLocale>
 #include <QSet>
+#include <QThread>
 #include <QThreadPool>
 #include <QTimer>
 
@@ -24,6 +31,21 @@ constexpr int kMaxWatchedEntries = 500;
 // archive, a build writing many files) into one rescan instead of one per
 // notification.
 constexpr int kAutoRefreshDebounceMs = 300;
+
+// Folder sizes walk whole subtrees. On their own small pool they can't
+// occupy every thread of the global one, which file operations, directory
+// scans and searches all need to start promptly.
+QThreadPool *folderSizePool()
+{
+    static QThreadPool pool;
+    static const bool configured = [] {
+        pool.setMaxThreadCount(2);
+        pool.setThreadPriority(QThread::LowPriority);
+        return true;
+    }();
+    Q_UNUSED(configured);
+    return &pool;
+}
 
 QString formatSize(qint64 bytes)
 {
@@ -83,15 +105,30 @@ void FileSystemModel::setRootPath(const QString &path)
 
     m_rootPath = path;
     watchRootDirectory();
-    startScan();
+    startScan(/*incremental=*/false);
 }
 
 void FileSystemModel::refresh()
 {
-    startScan();
+    startScan(/*incremental=*/true);
 }
 
-void FileSystemModel::startScan()
+void FileSystemModel::setShowHidden(bool show)
+{
+    if (m_showHidden == show)
+        return;
+    m_showHidden = show;
+    if (!m_rootPath.isEmpty())
+        refresh();
+}
+
+bool FileSystemModel::isHidden(const QModelIndex &index) const
+{
+    const FileEntry *entry = entryForRow(index.row());
+    return entry && entry->isHidden;
+}
+
+void FileSystemModel::startScan(bool incremental)
 {
     if (m_cancelFlag)
         m_cancelFlag->storeRelaxed(1);
@@ -104,15 +141,17 @@ void FileSystemModel::startScan()
         m_folderSizeCancelFlag->storeRelaxed(1);
     ++m_folderSizeGeneration;
 
-    // Every scan resets the view, which ends any inline edit in progress, so
-    // there's nothing left to protect from a rescan once one starts.
     m_autoRefreshSuspended = false;
+    m_incrementalScan = incremental;
+    m_incomingEntries.clear();
 
     emit scanAboutToStart();
-    beginResetModel();
-    m_entries.clear();
-    m_visibleRows.clear();
-    endResetModel();
+    if (!incremental) {
+        beginResetModel();
+        m_entries.clear();
+        m_visibleRows.clear();
+        endResetModel();
+    }
 
     ++m_generation;
     m_cancelFlag = QSharedPointer<QAtomicInt>::create(0);
@@ -133,7 +172,7 @@ void FileSystemModel::startScan()
         return;
     }
 
-    auto *task = new DirectoryScanTask(m_rootPath, m_generation, m_cancelFlag);
+    auto *task = new DirectoryScanTask(m_rootPath, m_generation, m_cancelFlag, m_showHidden);
     connect(task, &DirectoryScanTask::batchReady, this, &FileSystemModel::handleBatchReady);
     connect(task, &DirectoryScanTask::finished, this, &FileSystemModel::handleScanFinished);
     QThreadPool::globalInstance()->start(task);
@@ -224,6 +263,13 @@ void FileSystemModel::updateFilterRegex()
         m_filterRegex.setPatternOptions(QRegularExpression::CaseInsensitiveOption);
 }
 
+QString FileSystemModel::filterError() const
+{
+    if (m_filterText.isEmpty() || m_filterMode != FilterMode::Regex || m_filterRegex.isValid())
+        return {};
+    return m_filterRegex.errorString();
+}
+
 bool FileSystemModel::passesFilter(const FileEntry &entry) const
 {
     if (m_filterText.isEmpty())
@@ -266,6 +312,11 @@ void FileSystemModel::handleBatchReady(int generation, QVector<FileEntry> entrie
     if (generation != m_generation || entries.isEmpty())
         return;
 
+    if (m_incrementalScan) {
+        m_incomingEntries += entries;
+        return;
+    }
+
     if (hasActiveFilter()) {
         // Streaming new rows in while a filter is active would require
         // recomputing which of them are visible and at what display
@@ -289,6 +340,8 @@ void FileSystemModel::handleScanFinished(int generation, bool wasCancelled)
         return;
 
     if (!wasCancelled) {
+        if (m_incrementalScan)
+            applyIncrementalScan();
         applySort();
         syncWatchedEntries();
         startFolderSizeTasks();
@@ -300,6 +353,78 @@ void FileSystemModel::handleScanFinished(int generation, bool wasCancelled)
         entry.isDir ? ++dirCount : ++fileCount;
 
     emit scanFinished(fileCount, dirCount);
+}
+
+// Turns m_entries into m_incomingEntries by removing, updating and adding
+// rows, rather than resetting: the view's scroll position, selection and
+// current item all survive. Folder sizes already computed are kept until
+// the next folder-size pass replaces them.
+void FileSystemModel::applyIncrementalScan()
+{
+    m_incrementalScan = false;
+    QVector<FileEntry> incoming;
+    incoming.swap(m_incomingEntries);
+
+    QHash<QString, int> incomingIndex;
+    incomingIndex.reserve(incoming.size());
+    for (int i = 0; i < incoming.size(); ++i)
+        incomingIndex.insert(incoming.at(i).absolutePath, i);
+
+    if (hasActiveFilter()) {
+        // Row numbers aren't m_entries indices while filtered; a reset is
+        // the simple, correct option here.
+        QHash<QString, qint64> folderSizes;
+        for (const FileEntry &entry : std::as_const(m_entries)) {
+            if (entry.isDir && entry.size >= 0)
+                folderSizes.insert(entry.absolutePath, entry.size);
+        }
+        beginResetModel();
+        m_entries = incoming;
+        for (FileEntry &entry : m_entries) {
+            if (entry.isDir)
+                entry.size = folderSizes.value(entry.absolutePath, -1);
+        }
+        rebuildVisibleRows();
+        endResetModel();
+        return;
+    }
+
+    // 1. Rows that are gone, from the bottom up so indices stay valid.
+    QSet<QString> present;
+    for (int row = m_entries.size() - 1; row >= 0; --row) {
+        const QString &path = m_entries.at(row).absolutePath;
+        if (incomingIndex.contains(path)) {
+            present.insert(path);
+            continue;
+        }
+        beginRemoveRows(QModelIndex(), row, row);
+        m_entries.removeAt(row);
+        endRemoveRows();
+    }
+
+    // 2. Rows whose listing changed in place (size, date, attributes...).
+    for (int row = 0; row < m_entries.size(); ++row) {
+        FileEntry &current = m_entries[row];
+        FileEntry fresh = incoming.at(incomingIndex.value(current.absolutePath));
+        if (current.sameListingAs(fresh))
+            continue;
+        if (fresh.isDir)
+            fresh.size = current.size; // keep the computed folder size
+        current = fresh;
+        emit dataChanged(index(row, 0), index(row, ColumnCount - 1));
+    }
+
+    // 3. New rows, appended; applySort() (called next) puts them in place.
+    QVector<FileEntry> added;
+    for (const FileEntry &entry : std::as_const(incoming)) {
+        if (!present.contains(entry.absolutePath))
+            added.append(entry);
+    }
+    if (!added.isEmpty()) {
+        beginInsertRows(QModelIndex(), m_entries.size(), m_entries.size() + added.size() - 1);
+        m_entries += added;
+        endInsertRows();
+    }
 }
 
 QString FileSystemModel::filePath(const QModelIndex &index) const
@@ -376,7 +501,7 @@ void FileSystemModel::startFolderSizeTasks()
             continue;
         auto *task = new FolderSizeTask(entry.absolutePath, generation, cancelFlag);
         connect(task, &FolderSizeTask::sizeReady, this, &FileSystemModel::handleFolderSizeReady);
-        QThreadPool::globalInstance()->start(task);
+        folderSizePool()->start(task);
     }
 }
 
@@ -466,10 +591,17 @@ QVariant FileSystemModel::data(const QModelIndex &index, int role) const
             return entry.isDir ? tr("File folder") : m_iconProvider.type(QFileInfo(entry.absolutePath));
         case ModifiedColumn:
             return QLocale::system().toString(entry.modified, QLocale::ShortFormat);
+        case AttributesColumn:
+            return entry.attributes;
         default:
             return {};
         }
     }
+
+    // Hidden entries, when shown at all, are drawn dimmed -- the usual cue
+    // that they are not part of the folder's ordinary content.
+    if (role == Qt::ForegroundRole && entry.isHidden)
+        return QGuiApplication::palette().color(QPalette::Disabled, QPalette::Text);
 
     if (role == Qt::DecorationRole && index.column() == NameColumn)
         return m_iconProvider.icon(QFileInfo(entry.absolutePath));
@@ -494,6 +626,8 @@ QVariant FileSystemModel::headerData(int section, Qt::Orientation orientation, i
         return tr("Type");
     case ModifiedColumn:
         return tr("Date Modified");
+    case AttributesColumn:
+        return tr("Attributes");
     default:
         return {};
     }
@@ -514,7 +648,7 @@ bool FileSystemModel::setData(const QModelIndex &index, const QVariant &value, i
         return false;
 
     const QString newName = value.toString().trimmed();
-    if (newName.isEmpty() || newName.contains(QLatin1Char('/')) || newName.contains(QLatin1Char('\\'))) {
+    if (!FsUtil::isValidFileName(newName)) {
         emit errorOccurred(tr("“%1” is not a valid name.").arg(newName));
         return false;
     }
@@ -532,9 +666,11 @@ bool FileSystemModel::setData(const QModelIndex &index, const QVariant &value, i
         return false;
     }
 
+    const QString oldPath = entry.absolutePath;
     entry.name = newName;
     entry.absolutePath = newPath;
     emit dataChanged(index, index);
+    emit entryRenamed(oldPath, newPath);
     return true;
 }
 
@@ -568,6 +704,8 @@ bool FileSystemModel::rawLessThan(const FileEntry &a, const FileEntry &b, int co
                                  Qt::CaseInsensitive) < 0;
     case ModifiedColumn:
         return a.modified < b.modified;
+    case AttributesColumn:
+        return a.attributes < b.attributes;
     case NameColumn:
     default:
         return QString::compare(a.name, b.name, Qt::CaseInsensitive) < 0;

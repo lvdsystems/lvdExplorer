@@ -35,7 +35,7 @@ class FileSystemModel : public QAbstractTableModel
     Q_OBJECT
 
 public:
-    enum Column { NameColumn = 0, SizeColumn, TypeColumn, ModifiedColumn, ColumnCount };
+    enum Column { NameColumn = 0, SizeColumn, TypeColumn, ModifiedColumn, AttributesColumn, ColumnCount };
     // Wildcard: "*"/"?" matched against the whole file name, same as
     // SearchOptions::Mode::Wildcard.
     enum class FilterMode { Substring, Regex, Wildcard };
@@ -44,7 +44,16 @@ public:
 
     void setRootPath(const QString &path);
     QString rootPath() const { return m_rootPath; }
+    // Rescans the current folder and applies only the differences (rows
+    // removed, added, changed) instead of resetting the model, so the
+    // view keeps its scroll position and selection. With a filter active
+    // it still resets -- see the class comment.
     void refresh();
+
+    // Whether hidden and system entries are listed at all. Display only.
+    void setShowHidden(bool show);
+    bool showHidden() const { return m_showHidden; }
+    bool isHidden(const QModelIndex &index) const;
 
     // While an inline rename is open, a watcher-triggered rescan would reset
     // the view and tear the editor down mid-edit, so it's held until resumed.
@@ -61,6 +70,9 @@ public:
     void setFilterText(const QString &text);
     void setFilterMode(FilterMode mode);
     QString filterText() const { return m_filterText; }
+    // Non-empty when the filter is a regular expression that doesn't
+    // compile (nothing matches then); the text is the parser's message.
+    QString filterError() const;
     FilterMode filterMode() const { return m_filterMode; }
 
     // Off by default: walking every subfolder is real disk I/O that a
@@ -92,6 +104,8 @@ signals:
     void scanStarted();
     void scanFinished(int fileCount, int dirCount);
     void errorOccurred(const QString &message);
+    // An inline rename went through (for the undo history).
+    void entryRenamed(const QString &oldPath, const QString &newPath);
 
 private slots:
     void handleBatchReady(int generation, QVector<FileEntry> entries);
@@ -101,7 +115,8 @@ private slots:
     void handleFolderSizeReady(int generation, QString folderPath, qint64 size);
 
 private:
-    void startScan();
+    void startScan(bool incremental);
+    void applyIncrementalScan();
     void applySort();
     bool hasActiveFilter() const { return !m_filterText.isEmpty(); }
     bool passesFilter(const FileEntry &entry) const;
@@ -132,6 +147,12 @@ private:
     FilterMode m_filterMode = FilterMode::Substring;
     QRegularExpression m_filterRegex;
     bool m_readOnly = false;
+    bool m_showHidden = false;
+
+    // A refresh collects the rescan here instead of streaming it into
+    // m_entries; the differences are applied in one go when it finishes.
+    bool m_incrementalScan = false;
+    QVector<FileEntry> m_incomingEntries;
 
     bool m_calculateFolderSizes = false;
     int m_folderSizeGeneration = 0;

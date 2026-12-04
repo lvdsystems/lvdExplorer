@@ -23,7 +23,13 @@ public:
     void receiveTab(PaneContainer *source, int sourceIndex, int destIndex);
 
     PaneSessionState captureState() const;
-    void applyState(const PaneSessionState &state);
+    // unavailablePaths, if given, collects saved paths that no longer
+    // exist; those tabs open the nearest existing parent instead.
+    void applyState(const PaneSessionState &state, QStringList *unavailablePaths = nullptr);
+
+    FilePane *currentPane() const;
+    // Opens path in a new tab and makes it current.
+    FilePane *openTab(const QString &path);
 
 public slots:
     // Also reachable from PaneTabBar: double-clicking empty space on the
@@ -31,10 +37,20 @@ public slots:
     // corner "+" button does.
     void addNewTab();
 
-private slots:
+    // Closing the only tab doesn't remove it (a pane always shows
+    // something): it goes back to the home folder instead.
     void closeTab(int index);
+    void closeCurrentTab();
+    void duplicateTab(int index);
+    void closeOtherTabs(int index);
+    void closeTabsToTheRight(int index);
+
+signals:
+    // "Open in other pane" from the tab menu; MainWindow knows which pane
+    // the other one is.
+    void openInOtherPaneRequested(const QString &path);
 
 private:
-    FilePane *createPane(const QString &initialPath);
+    FilePane *createPane(const QString &initialPath, bool *exactLocation = nullptr);
     void updateTabLabel(FilePane *pane);
 };

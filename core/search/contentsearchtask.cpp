@@ -1,5 +1,7 @@
 #include "core/search/contentsearchtask.h"
 
+#include "core/ops/fsutil.h"
+
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -74,7 +76,7 @@ void ContentSearchTask::run()
     batch.reserve(kBatchSize);
     bool cancelled = false;
 
-    const QDir::Filters filters = QDir::Files | QDir::NoDotAndDotDot;
+    const QDir::Filters filters = FsUtil::kAllFiles;
     // Deliberately no FollowSymlinks, same reasoning as SearchTask (avoids
     // cyclic-symlink loops without a separate visited-path set).
     const auto iterFlags = m_options.recursive ? QDirIterator::Subdirectories : QDirIterator::IteratorFlags();

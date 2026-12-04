@@ -6,9 +6,14 @@
 #include <QMainWindow>
 #include <QPointer>
 
+class PaneContainer;
 class PaneGridWidget;
 class FilePane;
 class FinderPanel;
+class FolderTreePanel;
+class OperationsPanel;
+class PreviewPanel;
+class QLabel;
 class BookmarksPanel;
 class QDockWidget;
 class QAction;
@@ -24,11 +29,17 @@ public:
 protected:
     void closeEvent(QCloseEvent *event) override;
 
+private slots:
+    // From a tab's "Open in Other Pane"; the sender is its PaneContainer.
+    void openInOtherPane(const QString &path);
+
 private:
     void setupMenus();
     void setupFinder();
     void setupBookmarks();
     void setupStatusBar();
+    void setupSidePanels();
+    void openDuplicateFinder();
     void openSessionManager();
     void openFolderCompare();
     void setTheme(ThemeManager::Theme theme);
@@ -41,12 +52,28 @@ private:
     void saveSession();
     void saveSessionAs();
     void rebuildRecentSessionsMenu();
+    void setupEditMenu();
+    void watchContainers();
+    FilePane *activePane() const;
+    FilePane *otherPane() const;
+    PaneContainer *containerOf(FilePane *pane) const;
+    void transferToOtherPane(bool move);
+    void performUndo();
+    void refreshAllPanes();
+    void updateUndoAction();
 
     PaneGridWidget *m_grid = nullptr;
     QDockWidget *m_finderDock = nullptr;
     FinderPanel *m_finderPanel = nullptr;
     QDockWidget *m_bookmarksDock = nullptr;
     BookmarksPanel *m_bookmarksPanel = nullptr;
+    QDockWidget *m_folderTreeDock = nullptr;
+    FolderTreePanel *m_folderTreePanel = nullptr;
+    QDockWidget *m_previewDock = nullptr;
+    PreviewPanel *m_previewPanel = nullptr;
+    QDockWidget *m_operationsDock = nullptr;
+    OperationsPanel *m_operationsPanel = nullptr;
+    QLabel *m_operationsLabel = nullptr;
     QPointer<FilePane> m_lastFocusedPane;
     QPointer<FilePane> m_secondLastFocusedPane;
 
@@ -54,4 +81,5 @@ private:
     QMenu *m_sessionMenu = nullptr;
     QAction *m_manageSessionsAction = nullptr;
     QList<QAction *> m_recentSessionActions;
+    QAction *m_undoAction = nullptr;
 };

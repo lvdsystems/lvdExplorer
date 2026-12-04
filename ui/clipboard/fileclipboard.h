@@ -27,4 +27,8 @@ void set(const QStringList &paths, bool cut, bool sourceReadOnly);
 
 Contents get();
 
+// Empties the clipboard, but only if it still holds exactly these paths --
+// used after a Cut has been pasted, when they no longer exist.
+void clearIfStill(const QStringList &paths);
+
 } // namespace FileClipboard

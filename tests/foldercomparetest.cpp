@@ -12,6 +12,9 @@ class FolderCompareTest : public QObject
 
 private slots:
     void classifiesOnlyInAOnlyInBDifferentAndIdentical();
+    void recursiveComparisonListsNestedDifferences();
+    void contentComparisonCatchesSameSizeChanges();
+    void fileAgainstFolderIsAMismatch();
 };
 
 namespace {
@@ -81,6 +84,76 @@ void FolderCompareTest::classifiesOnlyInAOnlyInBDifferentAndIdentical()
     const auto *differs = findEntry(QStringLiteral("differs.txt"));
     QVERIFY(differs);
     QVERIFY(differs->differs());
+}
+
+void FolderCompareTest::recursiveComparisonListsNestedDifferences()
+{
+    QTemporaryDir dirA, dirB;
+    QVERIFY(dirA.isValid() && dirB.isValid());
+    QVERIFY(QDir(dirA.path()).mkpath(QStringLiteral("shared/deep")));
+    QVERIFY(QDir(dirB.path()).mkpath(QStringLiteral("shared/deep")));
+    QVERIFY(QDir(dirA.path()).mkpath(QStringLiteral("only-a-dir/inner")));
+    write(dirA.path() + QStringLiteral("/shared/deep/extra.txt"), "only on the A side");
+    write(dirA.path() + QStringLiteral("/only-a-dir/inner/file.txt"), "x");
+    write(dirA.path() + QStringLiteral("/shared/changed.txt"), "short");
+    write(dirB.path() + QStringLiteral("/shared/changed.txt"), "much longer than that");
+
+    // Not recursive: the shared folder is one entry and nothing inside it
+    // is looked at.
+    const QVector<FolderCompareEntry> flat = compareFolders(dirA.path(), dirB.path());
+    QCOMPARE(flat.size(), 2);
+
+    FolderCompareOptions options;
+    options.recursive = true;
+    const QVector<FolderCompareEntry> entries = compareFolders(dirA.path(), dirB.path(), options);
+    QStringList names;
+    for (const auto &entry : entries)
+        names << entry.name;
+    // A folder missing from one side is a single entry, not its contents.
+    QCOMPARE(names, (QStringList{QStringLiteral("only-a-dir"), QStringLiteral("shared/changed.txt"),
+                                 QStringLiteral("shared/deep/extra.txt")}));
+    QVERIFY(entries.at(0).onlyInA() && entries.at(0).isDir);
+    QVERIFY(entries.at(1).differs());
+    QVERIFY(entries.at(2).onlyInA());
+}
+
+void FolderCompareTest::contentComparisonCatchesSameSizeChanges()
+{
+    QTemporaryDir dirA, dirB;
+    QVERIFY(dirA.isValid() && dirB.isValid());
+    const QString fileA = dirA.path() + QStringLiteral("/data.bin");
+    const QString fileB = dirB.path() + QStringLiteral("/data.bin");
+    write(fileA, "AAAA");
+    write(fileB, "AABA");
+    QFile handle(fileB);
+    QVERIFY(handle.open(QIODevice::ReadWrite));
+    QVERIFY(handle.setFileTime(QFileInfo(fileA).lastModified(), QFileDevice::FileModificationTime));
+    handle.close();
+
+    // Same size, same time: indistinguishable without reading them.
+    QVERIFY(!compareFolders(dirA.path(), dirB.path()).first().differs());
+
+    FolderCompareOptions options;
+    options.compareContents = true;
+    const QVector<FolderCompareEntry> entries = compareFolders(dirA.path(), dirB.path(), options);
+    QCOMPARE(entries.size(), 1);
+    QVERIFY(entries.first().contentChecked);
+    QVERIFY(entries.first().differs());
+}
+
+void FolderCompareTest::fileAgainstFolderIsAMismatch()
+{
+    QTemporaryDir dirA, dirB;
+    QVERIFY(dirA.isValid() && dirB.isValid());
+    write(dirA.path() + QStringLiteral("/thing"), "a file");
+    QVERIFY(QDir(dirB.path()).mkdir(QStringLiteral("thing")));
+
+    FolderCompareOptions options;
+    options.recursive = true;
+    const QVector<FolderCompareEntry> entries = compareFolders(dirA.path(), dirB.path(), options);
+    QCOMPARE(entries.size(), 1);
+    QVERIFY(entries.first().typeMismatch);
+    QVERIFY(entries.first().differs());
 }
 
 QTEST_GUILESS_MAIN(FolderCompareTest)

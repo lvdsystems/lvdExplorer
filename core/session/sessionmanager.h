@@ -21,6 +21,10 @@ public:
     static QString dataDirectory();
     static QString sessionsDirectory();
 
+    // A session name is also its file name: no path separators, nothing
+    // the file system refuses. save/load/exists/remove all reject others.
+    static bool isValidName(const QString &sessionName);
+
     static bool save(const QString &sessionName, const SessionData &data);
     static bool load(const QString &sessionName, SessionData &outData);
     static bool exists(const QString &sessionName);

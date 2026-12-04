@@ -53,6 +53,14 @@ qt_add_executable(sessionmanagertest sessionmanagertest.cpp)
 target_link_libraries(sessionmanagertest PRIVATE lvdCore Qt6::Test)
 add_test(NAME SessionManagerTest COMMAND sessionmanagertest)
 
+qt_add_executable(fsutiltest fsutiltest.cpp)
+target_link_libraries(fsutiltest PRIVATE lvdCore Qt6::Test)
+add_test(NAME FsUtilTest COMMAND fsutiltest)
+
+qt_add_executable(layouttest layouttest.cpp)
+target_link_libraries(layouttest PRIVATE lvdUi Qt6::Test)
+add_test(NAME LayoutTest COMMAND layouttest)
+
 # Deliberately not add_test()'d -- see perftest.cpp's doc comment. It's a
 # QBENCHMARK-based timing suite, not a pass/fail check, and each run takes
 # far longer than the rest of the suite combined; run it directly instead.

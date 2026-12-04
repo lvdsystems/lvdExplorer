@@ -8,6 +8,7 @@
 #include "core/fsmodel/filesystemmodel.h"
 #include "core/ops/fileophandle.h"
 #include "core/ops/fileoprequest.h"
+#include "core/ops/fsutil.h"
 #include "core/ops/opsengine.h"
 #include "platform/platformshell.h"
 #include "ui/bookmarks/bookmarkmanager.h"
@@ -17,12 +18,20 @@
 #include "ui/dialogs/checksumdialog.h"
 #include "ui/dialogs/progressdialog.h"
 #include "ui/resources/iconfactory.h"
+#include "ui/settings/viewsettings.h"
 #include "ui/shortcuts/shortcutmanager.h"
+#include "ui/undo/undomanager.h"
 #include "ui/view/filetreeview.h"
 #include "ui/widgets/breadcrumbbar.h"
 
 #include <QAbstractItemDelegate>
 #include <QAction>
+#include <QApplication>
+#include <QClipboard>
+#include <QEvent>
+#include <QEventLoop>
+#include <QRegularExpression>
+#include <QTimer>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCursor>
@@ -40,6 +49,7 @@
 #include <QHash>
 #include <QMessageBox>
 #include <QPointer>
+#include <QPushButton>
 #include <QProcess>
 #include <QStorageInfo>
 #include <QStyle>
@@ -120,6 +130,23 @@ FilePane::FilePane(QWidget *parent)
     m_view->header()->resizeSection(FileSystemModel::SizeColumn, 90);
     m_view->header()->resizeSection(FileSystemModel::TypeColumn, 110);
     m_view->header()->resizeSection(FileSystemModel::ModifiedColumn, 150);
+    m_view->header()->resizeSection(FileSystemModel::AttributesColumn, 80);
+    m_view->header()->setSectionHidden(FileSystemModel::AttributesColumn, true); // opt-in, via the header's menu
+    m_view->header()->setMinimumSectionSize(40);
+    m_view->header()->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_view->header(), &QHeaderView::customContextMenuRequested, this, &FilePane::showHeaderMenu);
+    // Whenever another column or the pane itself changes width, the Name
+    // column takes up the difference (see fitNameColumn()).
+    connect(m_view->header(), &QHeaderView::sectionResized, this, [this](int section) {
+        if (section != FileSystemModel::NameColumn)
+            fitNameColumn();
+    });
+    m_view->viewport()->installEventFilter(this);
+    m_model->setShowHidden(ViewSettings::instance().showHidden());
+    connect(&ViewSettings::instance(), &ViewSettings::changed, this, [this] {
+        m_model->setShowHidden(ViewSettings::instance().showHidden());
+        fitNameColumn();
+    });
     m_view->setDragEnabled(true);
     m_view->setAcceptDrops(true);
     m_view->setDropIndicatorShown(true);
@@ -137,10 +164,15 @@ FilePane::FilePane(QWidget *parent)
     m_filterEdit->setPlaceholderText(tr("Filter this folder…"));
     m_filterEdit->setClearButtonEnabled(true);
     m_filterEdit->setMaximumWidth(220);
+    // Both may shrink well below their natural width: the pane's own
+    // minimum (see minimumSizeHint()) must not depend on its content.
+    m_filterEdit->setMinimumWidth(50);
     m_filterModeCombo = new QComboBox(addressBar);
     m_filterModeCombo->addItem(tr("Substring"));
     m_filterModeCombo->addItem(tr("Regex"));
     m_filterModeCombo->addItem(tr("Wildcard"));
+    m_filterModeCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_filterModeCombo->setMinimumContentsLength(4);
     m_filterModeCombo->setToolTip(
         tr("How the filter text is matched: plain substring, regular expression, or \"*\"/\"?\" wildcards."));
     addressLayout->addWidget(m_breadcrumb, 1);
@@ -174,6 +206,32 @@ FilePane::FilePane(QWidget *parent)
                                                 QKeySequence(Qt::ALT | Qt::Key_Up));
     ShortcutManager::instance().registerAction(m_refreshAction, QStringLiteral("pane.refresh"), tr("Pane: Refresh"),
                                                 QKeySequence::Refresh);
+
+    // Back/Forward double as history lists: the arrow next to each button
+    // opens the folders it would step through, nearest first.
+    for (QAction *historyAction : {m_backAction, m_forwardAction}) {
+        auto *button = qobject_cast<QToolButton *>(toolBar->widgetForAction(historyAction));
+        if (!button)
+            continue;
+        auto *historyMenu = new QMenu(button);
+        button->setMenu(historyMenu);
+        button->setPopupMode(QToolButton::MenuButtonPopup);
+        const bool backwards = historyAction == m_backAction;
+        connect(historyMenu, &QMenu::aboutToShow, this, [this, historyMenu, backwards] {
+            historyMenu->clear();
+            const int step = backwards ? -1 : 1;
+            int shown = 0;
+            for (int i = m_historyIndex + step; i >= 0 && i < m_history.size() && shown < 15; i += step, ++shown) {
+                QAction *entry = historyMenu->addAction(QDir::toNativeSeparators(m_history.at(i)));
+                connect(entry, &QAction::triggered, this, [this, i] {
+                    if (i < 0 || i >= m_history.size())
+                        return;
+                    m_historyIndex = i;
+                    navigateInternal(m_history.at(i));
+                });
+            }
+        });
+    }
 
     connect(m_backAction, &QAction::triggered, this, &FilePane::goBack);
     connect(m_forwardAction, &QAction::triggered, this, &FilePane::goForward);
@@ -256,12 +314,53 @@ FilePane::FilePane(QWidget *parent)
     layout->addWidget(m_view, 1);
 
     connect(m_filterEdit, &QLineEdit::textChanged, m_model, &FileSystemModel::setFilterText);
-    connect(m_filterEdit, &QLineEdit::textChanged, this, [this] { updateStatusText(); });
+    connect(m_filterEdit, &QLineEdit::textChanged, this, [this] {
+        updateFilterFeedback();
+        updateStatusText();
+    });
     connect(m_filterModeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
         const auto mode = index == 1   ? FileSystemModel::FilterMode::Regex
                          : index == 2  ? FileSystemModel::FilterMode::Wildcard
                                        : FileSystemModel::FilterMode::Substring;
         m_model->setFilterMode(mode);
+        updateFilterFeedback();
+    });
+
+    auto *focusFilterAction = new QAction(tr("Filter"), this);
+    focusFilterAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    addAction(focusFilterAction);
+    ShortcutManager::instance().registerAction(focusFilterAction, QStringLiteral("pane.focusFilter"),
+                                                tr("Pane: Focus Filter"),
+                                                QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F));
+    connect(focusFilterAction, &QAction::triggered, this, [this] {
+        m_filterEdit->setFocus();
+        m_filterEdit->selectAll();
+    });
+
+    auto *editAddressAction = new QAction(tr("Edit Address"), this);
+    editAddressAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    addAction(editAddressAction);
+    ShortcutManager::instance().registerAction(editAddressAction, QStringLiteral("pane.editAddress"),
+                                                tr("Pane: Edit Address"), QKeySequence(Qt::CTRL | Qt::Key_L));
+    connect(editAddressAction, &QAction::triggered, this, [this] { m_breadcrumb->beginEditing(); });
+
+    auto *copyPathAction = new QAction(tr("Copy Path"), m_view);
+    copyPathAction->setShortcutContext(Qt::WidgetShortcut);
+    m_view->addAction(copyPathAction);
+    ShortcutManager::instance().registerAction(copyPathAction, QStringLiteral("pane.copyPath"), tr("Pane: Copy Path"),
+                                                QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_C));
+    connect(copyPathAction, &QAction::triggered, this, &FilePane::copySelectedPaths);
+
+    auto *selectPatternAction = new QAction(tr("Select by Pattern..."), m_view);
+    selectPatternAction->setShortcutContext(Qt::WidgetShortcut);
+    m_view->addAction(selectPatternAction);
+    ShortcutManager::instance().registerAction(selectPatternAction, QStringLiteral("pane.selectPattern"),
+                                                tr("Pane: Select by Pattern"), QKeySequence(Qt::CTRL | Qt::Key_Plus));
+    connect(selectPatternAction, &QAction::triggered, this, &FilePane::selectByPattern);
+
+    // An inline rename is undoable like any other rename.
+    connect(m_model, &FileSystemModel::entryRenamed, this, [](const QString &oldPath, const QString &newPath) {
+        UndoManager::instance().record(UndoManager::Kind::Rename, {oldPath}, {newPath});
     });
 
     connect(m_view, &FileTreeView::activated, this, &FilePane::onActivated);
@@ -282,6 +381,14 @@ FilePane::FilePane(QWidget *parent)
                                                 QKeySequence::Delete);
     connect(deleteAction, &QAction::triggered, this, &FilePane::deleteSelected);
     m_view->addAction(deleteAction);
+
+    auto *deletePermanentlyAction = new QAction(tr("Delete Permanently"), m_view);
+    deletePermanentlyAction->setShortcutContext(Qt::WidgetShortcut);
+    ShortcutManager::instance().registerAction(deletePermanentlyAction, QStringLiteral("pane.deletePermanently"),
+                                                tr("Pane: Delete Permanently"),
+                                                QKeySequence(Qt::SHIFT | Qt::Key_Delete));
+    connect(deletePermanentlyAction, &QAction::triggered, this, [this] { deleteSelection(/*permanently=*/true); });
+    m_view->addAction(deletePermanentlyAction);
 
     auto *renameAction = new QAction(tr("Rename"), m_view);
     renameAction->setShortcutContext(Qt::WidgetShortcut);
@@ -317,9 +424,169 @@ FilePane::FilePane(QWidget *parent)
     m_view->addAction(m_pasteAction);
 
     connect(m_model, &FileSystemModel::scanFinished, this, [this](int, int) { updateStatusText(); });
-    connect(m_view->selectionModel(), &QItemSelectionModel::selectionChanged, this,
-            [this] { updateStatusText(); });
+    connect(m_view->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] {
+        updateStatusText();
+        emit currentItemChanged(currentItemPath());
+    });
+    connect(m_view->selectionModel(), &QItemSelectionModel::currentRowChanged, this,
+            [this] { emit currentItemChanged(currentItemPath()); });
+    updateFrame();
     updateStatusText();
+}
+
+QString FilePane::currentItemPath() const
+{
+    const QItemSelectionModel *selection = m_view->selectionModel();
+    const QModelIndex current = selection->currentIndex();
+    if (current.isValid() && selection->isRowSelected(current.row(), current.parent()))
+        return pathForIndex(current);
+    const QList<QModelIndex> selected = selectedNameIndexes();
+    return selected.isEmpty() ? QString() : pathForIndex(selected.first());
+}
+
+QSize FilePane::minimumSizeHint() const
+{
+    // Fixed and small on purpose. Left to the layout, a pane's minimum
+    // followed its content (toolbar, address row), and through the
+    // splitters that became the window's minimum: with deep folders open
+    // the window could not be made smaller, and dividers would not move.
+    return QSize(220, 160);
+}
+
+bool FilePane::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_view->viewport() && event->type() == QEvent::Resize)
+        fitNameColumn();
+    return QWidget::eventFilter(watched, event);
+}
+
+// Gives the Name column whatever width the visible other columns leave,
+// so the list fills the pane exactly: no horizontal scrollbar in a narrow
+// pane, no dead space in a wide one. The other columns stay freely
+// resizable; resizing one of them re-fits Name.
+void FilePane::fitNameColumn()
+{
+    if (m_fittingNameColumn || !ViewSettings::instance().fitNameColumn())
+        return;
+    QHeaderView *header = m_view->header();
+    if (header->isSectionHidden(FileSystemModel::NameColumn))
+        return;
+
+    int others = 0;
+    for (int section = 0; section < header->count(); ++section) {
+        if (section != FileSystemModel::NameColumn && !header->isSectionHidden(section))
+            others += header->sectionSize(section);
+    }
+    const int width = qMax(120, m_view->viewport()->width() - others);
+    if (width == header->sectionSize(FileSystemModel::NameColumn))
+        return;
+    m_fittingNameColumn = true;
+    header->resizeSection(FileSystemModel::NameColumn, width);
+    m_fittingNameColumn = false;
+}
+
+void FilePane::showHeaderMenu(const QPoint &pos)
+{
+    QHeaderView *header = m_view->header();
+    QMenu menu(this);
+    for (int section = FileSystemModel::SizeColumn; section < FileSystemModel::ColumnCount; ++section) {
+        QAction *action = menu.addAction(m_model->headerData(section, Qt::Horizontal, Qt::DisplayRole).toString());
+        action->setCheckable(true);
+        action->setChecked(!header->isSectionHidden(section));
+        connect(action, &QAction::toggled, this, [this, header, section](bool visible) {
+            header->setSectionHidden(section, !visible);
+            fitNameColumn();
+        });
+    }
+    menu.exec(header->mapToGlobal(pos));
+}
+
+void FilePane::setActive(bool active)
+{
+    if (m_active == active)
+        return;
+    m_active = active;
+    updateFrame();
+}
+
+// One frame, three states: read-only (orange) wins over active (the
+// palette's highlight colour); an inactive pane keeps a border of the same
+// width in the window colour, so nothing shifts when focus moves.
+void FilePane::updateFrame()
+{
+    QString color = QStringLiteral("palette(window)");
+    if (m_readOnly)
+        color = QStringLiteral("#d9822b");
+    else if (m_active)
+        color = QStringLiteral("palette(highlight)");
+    setStyleSheet(QStringLiteral("FilePane { border: 2px solid %1; }").arg(color));
+}
+
+void FilePane::updateFilterFeedback()
+{
+    const QString error = m_model->filterError();
+    m_filterEdit->setStyleSheet(error.isEmpty() ? QString() : QStringLiteral("QLineEdit { color: #c62828; }"));
+    m_filterEdit->setToolTip(error.isEmpty() ? QString() : tr("Not a valid regular expression: %1").arg(error));
+}
+
+void FilePane::focusView()
+{
+    m_view->setFocus();
+}
+
+void FilePane::copySelectedPaths()
+{
+    QStringList paths = selectedPaths();
+    if (paths.isEmpty())
+        paths.append(m_currentPath);
+    for (QString &path : paths)
+        path = QDir::toNativeSeparators(path);
+    QApplication::clipboard()->setText(paths.join(QLatin1Char('\n')));
+    showNotice(paths.size() == 1 ? tr("Path copied.") : tr("%1 paths copied.").arg(paths.size()));
+}
+
+void FilePane::selectByPattern()
+{
+    bool ok = false;
+    const QString pattern = QInputDialog::getText(this, tr("Select by Pattern"),
+                                                    tr("Select items whose name matches (wildcards * and ?):"),
+                                                    QLineEdit::Normal, m_lastSelectPattern, &ok).trimmed();
+    if (!ok || pattern.isEmpty())
+        return;
+    m_lastSelectPattern = pattern;
+
+    const QRegularExpression re(QRegularExpression::wildcardToRegularExpression(pattern),
+                                QRegularExpression::CaseInsensitiveOption);
+    QItemSelection selection;
+    for (int row = 0; row < m_model->rowCount(); ++row) {
+        const QModelIndex nameIndex = m_model->index(row, FileSystemModel::NameColumn);
+        if (re.match(nameIndex.data().toString()).hasMatch())
+            selection.select(nameIndex, nameIndex);
+    }
+    m_view->selectionModel()->select(selection, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    m_view->setFocus();
+}
+
+bool FilePane::restoreLocation(const QString &path)
+{
+    const QString cleaned = QDir::cleanPath(path);
+    QString target = cleaned;
+    // Walk up to the nearest folder that still exists: a session saved
+    // with a since-removed folder, an unplugged drive, an offline share.
+    while (!target.isEmpty() && !QFileInfo::exists(target) && !ArchiveReader::splitArchivePath(target, nullptr, nullptr)) {
+        const QString parent = QFileInfo(target).absolutePath();
+        if (parent == target)
+            break;
+        target = parent;
+    }
+    if (target.isEmpty() || !QFileInfo::exists(target))
+        target = QDir::homePath();
+
+    if (target != m_currentPath) {
+        navigateInternal(target);
+        pushHistory(target);
+    }
+    return FsUtil::sameFileName(target, cleaned);
 }
 
 void FilePane::navigateTo(const QString &path)
@@ -340,12 +607,18 @@ void FilePane::navigateTo(const QString &path)
 
 void FilePane::navigateInternal(const QString &path)
 {
+    // A filter typed for one folder makes the next one look empty; it only
+    // carries over when asked to.
+    if (path != m_currentPath && !ViewSettings::instance().keepFilterOnNavigate() && !m_filterEdit->text().isEmpty())
+        m_filterEdit->clear();
     m_currentPath = path;
     m_inArchive = ArchiveReader::splitArchivePath(path, nullptr, nullptr);
     m_model->setReadOnly(changesBlocked());
     m_model->setRootPath(path);
     m_breadcrumb->setPath(path);
     updateNavigationActions();
+    m_freeSpaceText.clear();
+    updateFreeSpace();
     emit pathChanged(path);
 }
 
@@ -519,6 +792,14 @@ void FilePane::showContextMenu(const QPoint &pos)
     QAction *createZipAction = nullptr;
     if (!indexes.isEmpty() && !m_inArchive)
         createZipAction = menu.addAction(tr("Create Zip..."));
+    // A read-only pane takes no new or replaced content from these: both
+    // write into the folder being shown.
+    if (m_readOnly) {
+        for (QAction *action : {extractHereAction, extractToFolderAction, createZipAction}) {
+            if (action)
+                action->setEnabled(false);
+        }
+    }
 
     const bool singleFolderSelected = indexes.size() == 1 && isDirIndex(indexes.first());
     QAction *bookmarkAction = menu.addAction(
@@ -539,6 +820,9 @@ void FilePane::showContextMenu(const QPoint &pos)
     QAction *pasteAction = menu.addAction(tr("Paste"));
     pasteAction->setEnabled(!FileClipboard::get().isEmpty() && !m_inArchive);
     menu.addSeparator();
+    QAction *copyPathAction = menu.addAction(tr("Copy Path"));
+    QAction *selectPatternAction = menu.addAction(tr("Select by Pattern..."));
+    menu.addSeparator();
     QAction *checksumAction = menu.addAction(IconFactory::checksum(), tr("Checksums..."));
     checksumAction->setEnabled(!indexes.isEmpty() && !m_inArchive);
     menu.addSeparator();
@@ -548,13 +832,17 @@ void FilePane::showContextMenu(const QPoint &pos)
     // folder's own background menu (Explorer's New/Paste/view options),
     // same as right-clicking empty space in Explorer itself.
     QAction *nativeMenuAction = menu.addAction(IconFactory::shellMenu(), tr("More Options (Shell Menu)..."));
-    nativeMenuAction->setEnabled(!m_inArchive);
+    // The shell's own menu has Delete, Cut, Rename... that this app can't
+    // intercept, so a read-only pane doesn't offer it at all.
+    nativeMenuAction->setEnabled(!changesBlocked());
     menu.addSeparator();
     QAction *propertiesAction = menu.addAction(IconFactory::properties(), tr("Properties"));
     propertiesAction->setEnabled(!m_inArchive);
     menu.addSeparator();
     QAction *deleteAction = menu.addAction(tr("Delete"));
     deleteAction->setEnabled(!indexes.isEmpty());
+    QAction *deletePermanentlyAction = menu.addAction(tr("Delete Permanently..."));
+    deletePermanentlyAction->setEnabled(!indexes.isEmpty() && !m_inArchive);
 
     const QPoint globalPos = m_view->viewport()->mapToGlobal(pos);
     QAction *chosen = menu.exec(globalPos);
@@ -584,6 +872,12 @@ void FilePane::showContextMenu(const QPoint &pos)
         copySelected();
     else if (chosen == pasteAction)
         pasteClipboard();
+    else if (chosen == copyPathAction)
+        copySelectedPaths();
+    else if (chosen == selectPatternAction)
+        selectByPattern();
+    else if (chosen == deletePermanentlyAction)
+        deleteSelection(/*permanently=*/true);
     else if (chosen == checksumAction)
         showChecksums();
     else if (chosen == terminalAction)
@@ -675,42 +969,63 @@ void FilePane::launchOpenWith(const CustomAction &action, const QString &filePat
         QMessageBox::warning(this, tr("lvdExplorer"), tr("Could not launch “%1”.").arg(action.programPath));
 }
 
+FileOpHandle *FilePane::trackBackgroundJob(const QString &title)
+{
+    // Not an OpsEngine job, so nothing deletes this handle for us: it is
+    // owned by the pane and released by whoever reports the job finished.
+    auto *handle = new FileOpHandle(this);
+    new ProgressDialog(title, handle, this);
+    // Listed in the Operations panel next to the queued copy/move jobs.
+    OpsEngine::instance().announce(handle, tr("%1 — %2").arg(title, QDir::toNativeSeparators(m_currentPath)));
+    return handle;
+}
+
+void FilePane::startExtraction(const QString &archivePath, const QString &destDir, bool askOnConflict)
+{
+    FileOpHandle *handle = trackBackgroundJob(tr("Extracting"));
+    auto *task = new ArchiveExtractAllTask(archivePath, destDir, handle->cancelFlag(), askOnConflict);
+    connect(task, &ArchiveExtractAllTask::progress, handle, &FileOpHandle::progress);
+    connect(task, &ArchiveExtractAllTask::byteProgress, handle, &FileOpHandle::byteProgress);
+    connect(task, &ArchiveExtractAllTask::finished, this,
+            [this, handle, archivePath](const QStringList &extracted, const QString &error) {
+                const bool cancelled = error.isEmpty() && extracted.isEmpty() && handle->isCancelled();
+                emit handle->finished(
+                    cancelled,
+                    error.isEmpty() ? QStringList() : QStringList{QFileInfo(archivePath).fileName() + QStringLiteral(": ") + error});
+                handle->deleteLater();
+                refresh();
+            });
+    QThreadPool::globalInstance()->start(task);
+}
+
 void FilePane::extractArchivesHere(const QStringList &archivePaths)
 {
-    for (const QString &archivePath : archivePaths) {
-        auto *task = new ArchiveExtractAllTask(archivePath, m_currentPath);
-        connect(task, &ArchiveExtractAllTask::finished, this, [this](const QStringList &, const QString &error) {
-            if (!error.isEmpty()) {
-                QMessageBox::warning(this, tr("lvdExplorer"), error);
-                return;
-            }
-            refresh();
-        });
-        QThreadPool::globalInstance()->start(task);
+    if (changesBlocked()) {
+        showReadOnlyNotice(tr("Pane is read-only: extracting here is blocked."));
+        return;
     }
+    for (const QString &archivePath : archivePaths)
+        startExtraction(archivePath, m_currentPath, /*askOnConflict=*/true);
 }
 
 void FilePane::extractArchivesToSubfolder(const QStringList &archivePaths)
 {
+    if (changesBlocked()) {
+        showReadOnlyNotice(tr("Pane is read-only: extracting here is blocked."));
+        return;
+    }
     const QDir dir(m_currentPath);
     for (const QString &archivePath : archivePaths) {
-        const QString baseName = QFileInfo(archivePath).completeBaseName();
+        QString baseName = QFileInfo(archivePath).completeBaseName();
+        if (baseName.endsWith(QStringLiteral(".tar"), Qt::CaseInsensitive))
+            baseName.chop(4); // "name.tar.gz" -> "name"
         const QString destDir = dir.filePath(uniqueDestinationName(dir, baseName));
         // Reserves the name synchronously: extraction itself happens on a
         // background task, so without this, two same-named archives
         // selected together would both compute the same "not taken yet"
         // folder name and race to extract into it.
         QDir().mkpath(destDir);
-
-        auto *task = new ArchiveExtractAllTask(archivePath, destDir);
-        connect(task, &ArchiveExtractAllTask::finished, this, [this](const QStringList &, const QString &error) {
-            if (!error.isEmpty()) {
-                QMessageBox::warning(this, tr("lvdExplorer"), error);
-                return;
-            }
-            refresh();
-        });
-        QThreadPool::globalInstance()->start(task);
+        startExtraction(archivePath, destDir, /*askOnConflict=*/false);
     }
 }
 
@@ -718,7 +1033,7 @@ void FilePane::createZipArchive(const QStringList &sourcePaths)
 {
     if (sourcePaths.isEmpty())
         return;
-    if (m_inArchive) {
+    if (changesBlocked()) {
         showReadOnlyNotice(tr("Pane is read-only: creating a zip is blocked."));
         return;
     }
@@ -738,37 +1053,59 @@ void FilePane::createZipArchive(const QStringList &sourcePaths)
 
     const QDir dir(m_currentPath);
     QString zipPath;
+    ArchiveFormat format = ArchiveFormat::Zip;
+    bool addToExisting = false;
     while (true) {
         bool ok = false;
-        QString name = QInputDialog::getText(this, tr("Create Zip"), tr("Zip file name:"), QLineEdit::Normal,
-                                              proposedBaseName + QStringLiteral(".zip"), &ok);
+        QString name = QInputDialog::getText(this, tr("Create Zip"), tr("Archive file name (.zip or .7z):"),
+                                              QLineEdit::Normal, proposedBaseName + QStringLiteral(".zip"), &ok);
         if (!ok)
             return;
         name = name.trimmed();
         if (name.isEmpty())
             return;
-        if (!name.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive))
-            name += QStringLiteral(".zip");
+        if (name.endsWith(QStringLiteral(".7z"), Qt::CaseInsensitive)) {
+            format = ArchiveFormat::SevenZip;
+        } else {
+            format = ArchiveFormat::Zip;
+            if (!name.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive))
+                name += QStringLiteral(".zip");
+        }
+        if (!FsUtil::isValidFileName(name)) {
+            QMessageBox::warning(this, tr("Create Zip"), tr("“%1” is not a valid name.").arg(name));
+            continue;
+        }
 
         zipPath = dir.filePath(name);
         if (QFileInfo::exists(zipPath)) {
-            const QMessageBox::StandardButton answer = QMessageBox::question(
-                this, tr("Create Zip"), tr("“%1” already exists. Overwrite it?").arg(name),
-                QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
-            if (answer == QMessageBox::Cancel)
-                return;
-            if (answer == QMessageBox::No)
+            QMessageBox box(QMessageBox::Question, tr("Create Zip"), tr("“%1” already exists.").arg(name),
+                            QMessageBox::NoButton, this);
+            box.setInformativeText(tr("Add the selected items to it, or replace it with a new archive?"));
+            QPushButton *addButton = box.addButton(tr("Add to It"), QMessageBox::AcceptRole);
+            QPushButton *replaceButton = box.addButton(tr("Replace It"), QMessageBox::DestructiveRole);
+            QPushButton *renameButton = box.addButton(tr("Choose Another Name"), QMessageBox::ActionRole);
+            box.addButton(QMessageBox::Cancel);
+            box.setDefaultButton(addButton);
+            box.exec();
+            if (box.clickedButton() == renameButton)
                 continue; // back to the name prompt, proposed name unchanged
+            if (box.clickedButton() == addButton)
+                addToExisting = true;
+            else if (box.clickedButton() != replaceButton)
+                return;
         }
         break;
     }
 
-    auto *task = new ArchiveCreateTask(zipPath, sourcePaths);
-    connect(task, &ArchiveCreateTask::finished, this, [this](const QString &, const QString &error) {
-        if (!error.isEmpty()) {
-            QMessageBox::warning(this, tr("lvdExplorer"), error);
-            return;
-        }
+    FileOpHandle *handle = trackBackgroundJob(tr("Compressing"));
+    auto *task = new ArchiveCreateTask(zipPath, sourcePaths, handle->cancelFlag(), format, addToExisting);
+    connect(task, &ArchiveCreateTask::progress, handle, &FileOpHandle::progress);
+    connect(task, &ArchiveCreateTask::byteProgress, handle, &FileOpHandle::byteProgress);
+    connect(task, &ArchiveCreateTask::finished, this, [this, handle, zipPath](const QString &created, const QString &error) {
+        const bool cancelled = created.isEmpty() && error.isEmpty();
+        emit handle->finished(
+            cancelled, error.isEmpty() ? QStringList() : QStringList{QFileInfo(zipPath).fileName() + QStringLiteral(": ") + error});
+        handle->deleteLater();
         refresh();
     });
     QThreadPool::globalInstance()->start(task);
@@ -858,6 +1195,11 @@ void FilePane::showChecksums()
 
 void FilePane::deleteSelected()
 {
+    deleteSelection(/*permanently=*/false);
+}
+
+void FilePane::deleteSelection(bool permanently)
+{
     // Early exit purely for UX -- don't ask "are you sure?" only to reject
     // it right after. OpsEngine::submit() below is the real, unbypassable
     // enforcement point, this is just avoiding a pointless
@@ -867,23 +1209,35 @@ void FilePane::deleteSelected()
         return;
     }
 
-    const auto indexes = selectedNameIndexes();
-    if (indexes.isEmpty())
+    const QStringList paths = selectedPaths();
+    if (paths.isEmpty())
         return;
 
-    const QString question = indexes.size() == 1
-        ? tr("Move “%1” to the Trash?").arg(QFileInfo(m_model->filePath(indexes.first())).fileName())
-        : tr("Move %1 items to the Trash?").arg(indexes.size());
+    const QString name = QFileInfo(paths.first()).fileName();
+    if (permanently) {
+        // Always confirmed, whatever the "confirm delete" setting says:
+        // there is no Trash to get these back from.
+        const QString question = paths.size() == 1
+            ? tr("Permanently delete “%1”? This cannot be undone.").arg(name)
+            : tr("Permanently delete %1 items? This cannot be undone.").arg(paths.size());
+        if (QMessageBox::warning(this, tr("Delete Permanently"), question, QMessageBox::Yes | QMessageBox::No,
+                                 QMessageBox::No) != QMessageBox::Yes) {
+            return;
+        }
+    } else if (ViewSettings::instance().confirmDelete()) {
+        const QString question = paths.size() == 1 ? tr("Move “%1” to the Trash?").arg(name)
+                                                   : tr("Move %1 items to the Trash?").arg(paths.size());
+        if (QMessageBox::question(this, tr("Delete"), question) != QMessageBox::Yes)
+            return;
+    }
 
-    if (QMessageBox::question(this, tr("Delete"), question) != QMessageBox::Yes)
-        return;
+    submitDelete(paths, permanently);
+}
 
-    QStringList paths;
-    for (const QModelIndex &index : indexes)
-        paths.append(m_model->filePath(index));
-
+void FilePane::submitDelete(const QStringList &paths, bool permanently)
+{
     FileOpRequest request;
-    request.kind = FileOpKind::Delete;
+    request.kind = permanently ? FileOpKind::DeletePermanently : FileOpKind::Delete;
     request.sourcePaths = paths;
     request.sourceReadOnly = m_readOnly;
 
@@ -894,12 +1248,36 @@ void FilePane::deleteSelected()
         return;
     }
 
-    new ProgressDialog(tr("Deleting"), handle, this);
+    if (permanently) {
+        new ProgressDialog(tr("Deleting"), handle, this);
+        connect(handle, &FileOpHandle::finished, this, [this](bool, const QStringList &) { refresh(); });
+        return;
+    }
 
-    connect(handle, &FileOpHandle::finished, this, [this, paths](bool, const QStringList &failed) {
+    // Where there is no Trash (many network and removable drives) moving
+    // to it simply fails. Rather than leave it at an error, offer the one
+    // thing that can still be done -- explicitly, since it is not the same
+    // thing. The progress dialog stays quiet about those failures; this
+    // handler reports them, with that offer attached.
+    auto *progress = new ProgressDialog(tr("Deleting"), handle, this);
+    progress->setReportFailures(false);
+    connect(handle, &FileOpHandle::finished, this, [this, paths](bool wasCancelled, const QStringList &failed) {
+        refresh();
+        if (wasCancelled || failed.isEmpty())
+            return;
+        QStringList stillThere;
         for (const QString &path : paths) {
-            if (!failed.contains(QFileInfo(path).fileName()))
-                m_model->removeEntry(path);
+            if (failed.contains(QFileInfo(path).fileName()) && QFileInfo::exists(path))
+                stillThere.append(path);
+        }
+        if (stillThere.isEmpty())
+            return;
+        const QString question =
+            tr("%n item(s) could not be moved to the Trash (this location may not have one).\n\n"
+               "Delete permanently instead? This cannot be undone.", nullptr, stillThere.size());
+        if (QMessageBox::warning(this, tr("Delete"), question, QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+            == QMessageBox::Yes) {
+            submitDelete(stillThere, /*permanently=*/true);
         }
     });
 }
@@ -943,6 +1321,7 @@ void FilePane::openArchiveEntry(const QString &archiveEntryPath)
             return;
         }
         QDesktopServices::openUrl(QUrl::fromLocalFile(topLevel.first()));
+        showNotice(tr("Opened a temporary copy: changes made to it are not saved back into the archive."));
     });
     QThreadPool::globalInstance()->start(task);
 }
@@ -959,18 +1338,28 @@ QStringList FilePane::extractForTransfer(const QStringList &archiveEntryPaths)
     if (entries.isEmpty())
         return {};
 
-    ArchiveExtractTask task(archive, entries, newArchiveTempFolder());
+    // The drag needs real files before it can start, so this has to wait
+    // for the extraction -- but on a worker thread with a local event loop,
+    // so a large entry shows progress and can be cancelled instead of
+    // freezing the window.
+    FileOpHandle *handle = trackBackgroundJob(tr("Extracting"));
+    auto *task = new ArchiveExtractTask(archive, entries, newArchiveTempFolder(), handle->cancelFlag());
     QStringList topLevel;
     QString error;
-    connect(&task, &ArchiveExtractTask::finished, this, [&topLevel, &error](const QStringList &paths, const QString &message) {
+    QEventLoop loop;
+    connect(task, &ArchiveExtractTask::progress, handle, &FileOpHandle::progress);
+    connect(task, &ArchiveExtractTask::finished, &loop, [&](const QStringList &paths, const QString &message) {
         topLevel = paths;
         error = message;
+        loop.quit();
     });
-    task.run();
+    QThreadPool::globalInstance()->start(task);
+    loop.exec();
 
-    if (!error.isEmpty())
-        QMessageBox::warning(this, tr("lvdExplorer"), error);
-    return topLevel;
+    const bool cancelled = handle->isCancelled();
+    emit handle->finished(cancelled, error.isEmpty() ? QStringList() : QStringList{error});
+    handle->deleteLater();
+    return cancelled ? QStringList() : topLevel;
 }
 
 void FilePane::copyArchiveEntries(const QStringList &archiveEntryPaths)
@@ -1014,6 +1403,7 @@ void FilePane::pasteClipboard()
     request.destDir = m_currentPath;
     request.sourceReadOnly = contents.sourceReadOnly;
     request.destReadOnly = m_readOnly;
+    request.verify = ViewSettings::instance().verifyAfterCopy();
 
     QString rejection;
     FileOpHandle *handle = OpsEngine::instance().submit(request, &rejection);
@@ -1023,7 +1413,14 @@ void FilePane::pasteClipboard()
     }
 
     new ProgressDialog(contents.cut ? tr("Moving") : tr("Copying"), handle, this);
-    connect(handle, &FileOpHandle::finished, this, [this](bool, const QStringList &) { refresh(); });
+    recordForUndo(handle, contents.cut);
+    connect(handle, &FileOpHandle::finished, this, [this, contents](bool wasCancelled, const QStringList &failed) {
+        // A completed Cut has nothing left to paste a second time; leaving
+        // it on the clipboard would only produce "no longer exists" errors.
+        if (contents.cut && !wasCancelled && failed.isEmpty())
+            FileClipboard::clearIfStill(contents.paths);
+        refresh();
+    });
 }
 
 void FilePane::setReadOnly(bool readOnly)
@@ -1035,7 +1432,7 @@ void FilePane::setReadOnly(bool readOnly)
     m_readOnlyCheck->setChecked(readOnly);
     m_readOnlyCheck->blockSignals(false);
 
-    setStyleSheet(readOnly ? QStringLiteral("FilePane { border: 2px solid #d9822b; }") : QString());
+    updateFrame();
     updateStatusText();
 }
 
@@ -1051,7 +1448,53 @@ void FilePane::setCalculateFolderSizes(bool enabled)
 
 void FilePane::showReadOnlyNotice(const QString &message)
 {
+    // Both: the tooltip is where the eyes are, the status bar is where it
+    // can still be read a moment later.
     QToolTip::showText(QCursor::pos(), message, this);
+    showNotice(message);
+}
+
+void FilePane::showNotice(const QString &message)
+{
+    emit statusMessage(message);
+    // Back to the regular item/selection text after a few seconds, unless
+    // something newer replaced the notice in the meantime.
+    const int generation = ++m_noticeGeneration;
+    QTimer::singleShot(5000, this, [this, generation] {
+        if (generation == m_noticeGeneration)
+            emit statusMessage(m_statusText);
+    });
+}
+
+void FilePane::recordForUndo(FileOpHandle *handle, bool move)
+{
+    connect(handle, &FileOpHandle::transferred, this, [move](const QStringList &sources, const QStringList &dests) {
+        if (!sources.isEmpty())
+            UndoManager::instance().record(move ? UndoManager::Kind::Move : UndoManager::Kind::Copy, sources, dests);
+    });
+}
+
+void FilePane::transferSelectionTo(FilePane *destPane, bool move)
+{
+    if (!destPane || destPane == this)
+        return;
+    QStringList paths = selectedPaths();
+    if (paths.isEmpty())
+        return;
+    if (destPane->isBrowsingArchive()) {
+        showReadOnlyNotice(tr("The other pane is showing an archive, which cannot be written to."));
+        return;
+    }
+    if (m_inArchive) {
+        if (move) {
+            showReadOnlyNotice(tr("Pane is read-only: move is blocked."));
+            return;
+        }
+        paths = extractForTransfer(paths);
+        if (paths.isEmpty())
+            return;
+    }
+    destPane->handleFilesDropped(paths, destPane->currentPath(), this, /*forceCopy=*/!move, /*forceMove=*/move);
 }
 
 void FilePane::updateStatusText()
@@ -1078,9 +1521,31 @@ void FilePane::updateStatusText()
         text += tr(" — read-only");
     if (!m_filterEdit->text().isEmpty())
         text += tr(" — filtered");
+    if (!m_freeSpaceText.isEmpty())
+        text += tr(" — %1 free").arg(m_freeSpaceText);
 
     m_statusText = text;
     emit statusMessage(text);
+}
+
+// Free space is asked for on a worker thread: on an unreachable network
+// drive the query can block for a long timeout.
+void FilePane::updateFreeSpace()
+{
+    const int generation = ++m_freeSpaceGeneration;
+    QString archive;
+    const QString realPath = ArchiveReader::splitArchivePath(m_currentPath, &archive, nullptr) ? archive : m_currentPath;
+    QPointer<FilePane> self(this);
+    QThreadPool::globalInstance()->start([self, realPath, generation] {
+        const QStorageInfo storage(realPath);
+        const qint64 bytes = storage.isValid() && storage.isReady() ? storage.bytesAvailable() : -1;
+        QMetaObject::invokeMethod(qApp, [self, generation, bytes] {
+            if (!self || generation != self->m_freeSpaceGeneration)
+                return;
+            self->m_freeSpaceText = bytes < 0 ? QString() : QLocale::system().formattedDataSize(bytes);
+            self->updateStatusText();
+        });
+    });
 }
 
 TabSessionState FilePane::captureState() const
@@ -1088,6 +1553,7 @@ TabSessionState FilePane::captureState() const
     TabSessionState state;
     state.path = m_currentPath;
     state.headerState = m_view->header()->saveState();
+    state.headerColumnCount = FileSystemModel::ColumnCount;
     state.readOnly = m_readOnly;
     state.calculateFolderSizes = m_calculateFolderSizes;
     return state;
@@ -1095,9 +1561,13 @@ TabSessionState FilePane::captureState() const
 
 void FilePane::applyState(const TabSessionState &state)
 {
-    navigateTo(state.path);
+    restoreLocation(state.path);
     if (!state.headerState.isEmpty()) {
         m_view->header()->restoreState(state.headerState);
+        // Columns that didn't exist when this state was saved stay hidden
+        // (they are opt-in) instead of taking whatever the old blob implies.
+        for (int section = state.headerColumnCount; section < FileSystemModel::ColumnCount; ++section)
+            m_view->header()->setSectionHidden(section, true);
         // A session saved before columns became freely resizable may have
         // restored the old Stretch-on-Name/stretch-last-section setup;
         // reassert Interactive so a stale save can't silently undo the fix.
@@ -1106,6 +1576,7 @@ void FilePane::applyState(const TabSessionState &state)
     }
     setReadOnly(state.readOnly);
     setCalculateFolderSizes(state.calculateFolderSizes);
+    fitNameColumn();
 }
 
 void FilePane::navigateToAndSelect(const QString &folderPath, const QString &targetFilePath)
@@ -1142,6 +1613,18 @@ void FilePane::handleFilesDropped(const QStringList &sourcePaths, const QString 
         return;
     }
 
+    // Dropping a folder onto itself or into one of its own subfolders --
+    // usually a drag that slipped by a few pixels -- does nothing at all.
+    QStringList droppable;
+    for (const QString &path : sourcePaths) {
+        const QFileInfo info(path);
+        if (info.isDir() && FsUtil::isSameOrInside(destDir, path))
+            continue;
+        droppable.append(path);
+    }
+    if (droppable.isEmpty())
+        return;
+
     bool useMove;
     if (forceCopy)
         useMove = false;
@@ -1149,14 +1632,15 @@ void FilePane::handleFilesDropped(const QStringList &sourcePaths, const QString 
         useMove = true;
     else
         // Default convention: move within the same volume, copy across volumes.
-        useMove = QStorageInfo(sourcePaths.first()).rootPath() == QStorageInfo(destDir).rootPath();
+        useMove = QStorageInfo(droppable.first()).rootPath() == QStorageInfo(destDir).rootPath();
 
     FileOpRequest request;
     request.kind = useMove ? FileOpKind::Move : FileOpKind::Copy;
-    request.sourcePaths = sourcePaths;
+    request.sourcePaths = droppable;
     request.destDir = destDir;
     request.sourceReadOnly = sourcePane && sourcePane->isReadOnly();
     request.destReadOnly = isReadOnly();
+    request.verify = ViewSettings::instance().verifyAfterCopy();
 
     QString rejection;
     FileOpHandle *handle = OpsEngine::instance().submit(request, &rejection);
@@ -1166,6 +1650,7 @@ void FilePane::handleFilesDropped(const QStringList &sourcePaths, const QString 
     }
 
     new ProgressDialog(useMove ? tr("Moving") : tr("Copying"), handle, this);
+    recordForUndo(handle, useMove);
 
     // The source pane's tab could be closed while this runs in the
     // background (drop and copy/move are no longer synchronous with each

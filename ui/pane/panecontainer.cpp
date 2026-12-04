@@ -28,13 +28,30 @@ PaneContainer::PaneContainer(QWidget *parent)
     createPane(QDir::homePath());
 }
 
-FilePane *PaneContainer::createPane(const QString &initialPath)
+FilePane *PaneContainer::createPane(const QString &initialPath, bool *exactLocation)
 {
     auto *pane = new FilePane(this);
     const int index = addTab(pane, tr("New Tab"));
     connect(pane, &FilePane::pathChanged, this, [this, pane] { updateTabLabel(pane); });
     setCurrentIndex(index);
-    pane->navigateTo(initialPath);
+    // restoreLocation(), not navigateTo(): a path that has gone away opens
+    // its nearest existing parent instead of an error dialog and an empty
+    // tab.
+    const bool exact = pane->restoreLocation(initialPath);
+    if (exactLocation)
+        *exactLocation = exact;
+    return pane;
+}
+
+FilePane *PaneContainer::currentPane() const
+{
+    return qobject_cast<FilePane *>(currentWidget());
+}
+
+FilePane *PaneContainer::openTab(const QString &path)
+{
+    FilePane *pane = createPane(path);
+    pane->focusView();
     return pane;
 }
 
@@ -95,7 +112,7 @@ PaneSessionState PaneContainer::captureState() const
     return state;
 }
 
-void PaneContainer::applyState(const PaneSessionState &state)
+void PaneContainer::applyState(const PaneSessionState &state, QStringList *unavailablePaths)
 {
     while (count() > 0) {
         QWidget *tabWidget = widget(0);
@@ -112,7 +129,10 @@ void PaneContainer::applyState(const PaneSessionState &state)
         // createPane() already navigates to tabState.path; applyState()'s
         // own navigateTo() call is then a harmless no-op (same path), and
         // goes on to restore header/sort/read-only state.
-        FilePane *pane = createPane(tabState.path);
+        bool exact = true;
+        FilePane *pane = createPane(tabState.path, &exact);
+        if (!exact && unavailablePaths)
+            unavailablePaths->append(tabState.path);
         pane->applyState(tabState);
     }
 
@@ -128,10 +148,49 @@ void PaneContainer::addNewTab()
 
 void PaneContainer::closeTab(int index)
 {
-    if (count() <= 1)
-        return; // always keep at least one tab per pane
+    if (index < 0 || index >= count())
+        return;
+    if (count() <= 1) {
+        if (auto *pane = qobject_cast<FilePane *>(widget(index)))
+            pane->navigateTo(QDir::homePath());
+        return;
+    }
 
     QWidget *tabWidget = widget(index);
     removeTab(index);
     tabWidget->deleteLater();
+}
+
+void PaneContainer::closeCurrentTab()
+{
+    closeTab(currentIndex());
+}
+
+void PaneContainer::duplicateTab(int index)
+{
+    auto *source = qobject_cast<FilePane *>(widget(index));
+    if (!source)
+        return;
+    const TabSessionState state = source->captureState();
+    FilePane *copy = createPane(state.path);
+    copy->applyState(state);
+    tabBar()->moveTab(indexOf(copy), index + 1);
+    setCurrentWidget(copy);
+}
+
+void PaneContainer::closeOtherTabs(int index)
+{
+    QWidget *keep = widget(index);
+    if (!keep)
+        return;
+    for (int i = count() - 1; i >= 0; --i) {
+        if (widget(i) != keep)
+            closeTab(i);
+    }
+}
+
+void PaneContainer::closeTabsToTheRight(int index)
+{
+    for (int i = count() - 1; i > index; --i)
+        closeTab(i);
 }

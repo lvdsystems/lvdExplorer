@@ -37,6 +37,10 @@ public:
     // wherever the user was actually looking.
     void setInitialRoot(const QString &path);
 
+    // Small on purpose: as a dock this panel's minimum width is taken out
+    // of the panes' share of the window.
+    QSize minimumSizeHint() const override { return QSize(200, 220); }
+
 signals:
     // folderPath is the result's containing directory; filePath is the
     // full path to select once that directory has been navigated to.
@@ -60,6 +64,10 @@ private slots:
     void handleContentActivated(const QModelIndex &index);
 
 private:
+    void setupResultsView(QTreeView *view);
+    void showResultsMenu(QTreeView *view, const QPoint &pos);
+    QStringList selectedResultPaths(QTreeView *view) const;
+
     // Shared scope, common to both tabs.
     QLineEdit *m_rootEdit = nullptr;
     QCheckBox *m_recursiveCheck = nullptr;

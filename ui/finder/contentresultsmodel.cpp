@@ -2,6 +2,8 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QMimeData>
+#include <QUrl>
 
 ContentResultsModel::ContentResultsModel(QObject *parent)
     : QAbstractTableModel(parent)
@@ -90,4 +92,37 @@ QVariant ContentResultsModel::headerData(int section, Qt::Orientation orientatio
     default:
         return {};
     }
+}
+
+Qt::ItemFlags ContentResultsModel::flags(const QModelIndex &index) const
+{
+    Qt::ItemFlags result = QAbstractTableModel::flags(index);
+    if (index.isValid())
+        result |= Qt::ItemIsDragEnabled;
+    return result;
+}
+
+QStringList ContentResultsModel::mimeTypes() const
+{
+    return {QStringLiteral("text/uri-list")};
+}
+
+QMimeData *ContentResultsModel::mimeData(const QModelIndexList &indexes) const
+{
+    // One URL per file, however many cells (or matching lines) of it are
+    // selected.
+    QStringList seen;
+    QList<QUrl> urls;
+    for (const QModelIndex &index : indexes) {
+        const QString path = filePath(index);
+        if (path.isEmpty() || seen.contains(path))
+            continue;
+        seen.append(path);
+        urls.append(QUrl::fromLocalFile(path));
+    }
+    if (urls.isEmpty())
+        return nullptr;
+    auto *data = new QMimeData;
+    data->setUrls(urls);
+    return data;
 }

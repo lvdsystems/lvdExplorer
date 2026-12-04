@@ -1,5 +1,6 @@
 #include "core/session/sessionmanager.h"
 
+#include "core/ops/fsutil.h"
 #include "core/session/portablesettings.h"
 
 #include <QCoreApplication>
@@ -26,6 +27,7 @@ QJsonObject tabToJson(const TabSessionState &tab)
     QJsonObject obj;
     obj[QStringLiteral("path")] = tab.path;
     obj[QStringLiteral("headerState")] = QString::fromLatin1(tab.headerState.toBase64());
+    obj[QStringLiteral("headerColumns")] = tab.headerColumnCount;
     obj[QStringLiteral("readOnly")] = tab.readOnly;
     obj[QStringLiteral("calculateFolderSizes")] = tab.calculateFolderSizes;
     return obj;
@@ -36,6 +38,7 @@ TabSessionState tabFromJson(const QJsonObject &obj)
     TabSessionState tab;
     tab.path = obj.value(QStringLiteral("path")).toString();
     tab.headerState = QByteArray::fromBase64(obj.value(QStringLiteral("headerState")).toString().toLatin1());
+    tab.headerColumnCount = obj.value(QStringLiteral("headerColumns")).toInt(4);
     tab.readOnly = obj.value(QStringLiteral("readOnly")).toBool(false);
     tab.calculateFolderSizes = obj.value(QStringLiteral("calculateFolderSizes")).toBool(false);
     return tab;
@@ -77,6 +80,11 @@ QJsonDocument sessionToJson(const SessionData &data)
     root[QStringLiteral("window")] = window;
     root[QStringLiteral("paneLayout")] = data.paneLayout;
     root[QStringLiteral("panes")] = panes;
+
+    QJsonArray splitters;
+    for (const QByteArray &state : data.splitterStates)
+        splitters.append(QString::fromLatin1(state.toBase64()));
+    root[QStringLiteral("splitters")] = splitters;
     return QJsonDocument(root);
 }
 
@@ -93,6 +101,10 @@ SessionData sessionFromJson(const QJsonObject &root)
     const QJsonArray panes = root.value(QStringLiteral("panes")).toArray();
     for (const QJsonValue &value : panes)
         data.panes.append(paneFromJson(value.toObject()));
+
+    const QJsonArray splitters = root.value(QStringLiteral("splitters")).toArray();
+    for (const QJsonValue &value : splitters)
+        data.splitterStates.append(QByteArray::fromBase64(value.toString().toLatin1()));
 
     return data;
 }
@@ -123,8 +135,17 @@ QString SessionManager::sessionsDirectory()
     return dataDirectory() + QStringLiteral("/sessions");
 }
 
+bool SessionManager::isValidName(const QString &sessionName)
+{
+    // The name becomes a file name inside the sessions folder; anything
+    // that could step outside it (or that no file system accepts) is out.
+    return FsUtil::isValidFileName(sessionName) && FsUtil::isValidFileName(sessionName + QStringLiteral(".json"));
+}
+
 bool SessionManager::save(const QString &sessionName, const SessionData &data)
 {
+    if (!isValidName(sessionName))
+        return false;
     if (!QDir().mkpath(sessionsDirectory()))
         return false;
 
@@ -138,6 +159,8 @@ bool SessionManager::save(const QString &sessionName, const SessionData &data)
 
 bool SessionManager::load(const QString &sessionName, SessionData &outData)
 {
+    if (!isValidName(sessionName))
+        return false;
     QFile file(sessionFilePath(sessionName));
     if (!file.open(QIODevice::ReadOnly))
         return false;
@@ -153,12 +176,12 @@ bool SessionManager::load(const QString &sessionName, SessionData &outData)
 
 bool SessionManager::exists(const QString &sessionName)
 {
-    return QFile::exists(sessionFilePath(sessionName));
+    return isValidName(sessionName) && QFile::exists(sessionFilePath(sessionName));
 }
 
 bool SessionManager::remove(const QString &sessionName)
 {
-    if (!QFile::remove(sessionFilePath(sessionName)))
+    if (!isValidName(sessionName) || !QFile::remove(sessionFilePath(sessionName)))
         return false;
 
     QStringList recents = recentSessionNames();

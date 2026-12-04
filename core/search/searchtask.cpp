@@ -1,5 +1,7 @@
 #include "core/search/searchtask.h"
 
+#include "core/ops/fsutil.h"
+
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
@@ -37,7 +39,7 @@ void SearchTask::run()
     batch.reserve(kBatchSize);
     bool cancelled = false;
 
-    const QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
+    const QDir::Filters filters = FsUtil::kAllEntries;
     // Deliberately no FollowSymlinks: QDirIterator then simply won't
     // descend into symlinked directories, which sidesteps cyclic-symlink
     // loops without needing a separate visited-path set .

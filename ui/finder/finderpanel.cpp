@@ -7,8 +7,11 @@
 #include "ui/finder/contentresultsmodel.h"
 #include "ui/finder/searchresultsmodel.h"
 
+#include <QApplication>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -17,9 +20,11 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QPushButton>
 #include <QTabWidget>
 #include <QTreeView>
+#include <QUrl>
 #include <QVBoxLayout>
 
 FinderPanel::FinderPanel(QWidget *parent)
@@ -40,16 +45,19 @@ FinderPanel::FinderPanel(QWidget *parent)
     m_recursiveCheck->setChecked(true);
     m_caseSensitiveCheck = new QCheckBox(tr("Case sensitive"), this);
 
+    // One above the other: side by side, the two labels were what set the
+    // dock's minimum width (wider still once translated).
     auto *optionsRow = new QWidget(this);
-    auto *optionsRowLayout = new QHBoxLayout(optionsRow);
+    auto *optionsRowLayout = new QVBoxLayout(optionsRow);
     optionsRowLayout->setContentsMargins(0, 0, 0, 0);
+    optionsRowLayout->setSpacing(2);
     optionsRowLayout->addWidget(m_recursiveCheck);
     optionsRowLayout->addWidget(m_caseSensitiveCheck);
-    optionsRowLayout->addStretch();
 
     auto *scopeForm = new QFormLayout;
     scopeForm->addRow(tr("In:"), rootRow);
     scopeForm->addRow(QString(), optionsRow);
+    scopeForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
 
     // --- Filename tab ---
     auto *nameTab = new QWidget(this);
@@ -59,6 +67,9 @@ FinderPanel::FinderPanel(QWidget *parent)
     m_modeCombo->addItem(tr("Simple (substring)"));
     m_modeCombo->addItem(tr("Regular expression"));
     m_modeCombo->addItem(tr("Wildcard (*, ?)"));
+    // Sized for a few characters, not for its longest entry.
+    m_modeCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_modeCombo->setMinimumContentsLength(8);
 
     auto *nameForm = new QFormLayout;
     nameForm->addRow(tr("Find:"), m_patternEdit);
@@ -74,6 +85,7 @@ FinderPanel::FinderPanel(QWidget *parent)
 
     m_statusLabel = new QLabel(tr("Enter a filename and press Search."), nameTab);
     m_statusLabel->setWordWrap(true);
+    m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
     m_resultsModel = new SearchResultsModel(nameTab);
     m_resultsView = new QTreeView(nameTab);
@@ -81,7 +93,7 @@ FinderPanel::FinderPanel(QWidget *parent)
     m_resultsView->setRootIsDecorated(false);
     m_resultsView->setUniformRowHeights(true);
     m_resultsView->setAlternatingRowColors(true);
-    m_resultsView->setSelectionBehavior(QAbstractItemView::SelectRows);
+    setupResultsView(m_resultsView);
     m_resultsView->header()->setSectionResizeMode(SearchResultsModel::NameColumn, QHeaderView::Stretch);
 
     auto *nameLayout = new QVBoxLayout(nameTab);
@@ -99,6 +111,8 @@ FinderPanel::FinderPanel(QWidget *parent)
     m_contentModeCombo = new QComboBox(contentTab);
     m_contentModeCombo->addItem(tr("Simple (substring)"));
     m_contentModeCombo->addItem(tr("Regular expression"));
+    m_contentModeCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_contentModeCombo->setMinimumContentsLength(8);
 
     auto *contentForm = new QFormLayout;
     contentForm->addRow(tr("Find:"), m_contentPatternEdit);
@@ -115,6 +129,7 @@ FinderPanel::FinderPanel(QWidget *parent)
     m_contentStatusLabel = new QLabel(tr("Enter text and press Search. Binary files are skipped automatically."),
                                        contentTab);
     m_contentStatusLabel->setWordWrap(true);
+    m_contentStatusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
     m_contentResultsModel = new ContentResultsModel(contentTab);
     m_contentResultsView = new QTreeView(contentTab);
@@ -122,7 +137,7 @@ FinderPanel::FinderPanel(QWidget *parent)
     m_contentResultsView->setRootIsDecorated(false);
     m_contentResultsView->setUniformRowHeights(true);
     m_contentResultsView->setAlternatingRowColors(true);
-    m_contentResultsView->setSelectionBehavior(QAbstractItemView::SelectRows);
+    setupResultsView(m_contentResultsView);
     m_contentResultsView->header()->setSectionResizeMode(ContentResultsModel::SnippetColumn, QHeaderView::Stretch);
 
     auto *contentLayout = new QVBoxLayout(contentTab);
@@ -157,6 +172,57 @@ FinderPanel::FinderPanel(QWidget *parent)
     connect(m_contentEngine, &ContentSearchEngine::started, this, &FinderPanel::handleContentStarted);
     connect(m_contentEngine, &ContentSearchEngine::matchesReady, this, &FinderPanel::handleContentMatches);
     connect(m_contentEngine, &ContentSearchEngine::finished, this, &FinderPanel::handleContentFinished);
+}
+
+void FinderPanel::setupResultsView(QTreeView *view)
+{
+    view->setSelectionBehavior(QAbstractItemView::SelectRows);
+    view->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    view->setDragEnabled(true);
+    view->setDragDropMode(QAbstractItemView::DragOnly);
+    view->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(view, &QTreeView::customContextMenuRequested, this,
+            [this, view](const QPoint &pos) { showResultsMenu(view, pos); });
+}
+
+QStringList FinderPanel::selectedResultPaths(QTreeView *view) const
+{
+    QStringList paths;
+    const QModelIndexList rows = view->selectionModel()->selectedRows();
+    for (const QModelIndex &index : rows) {
+        const QString path = view == m_resultsView ? m_resultsModel->filePath(index)
+                                                   : m_contentResultsModel->filePath(index);
+        if (!path.isEmpty() && !paths.contains(path))
+            paths.append(path);
+    }
+    return paths;
+}
+
+void FinderPanel::showResultsMenu(QTreeView *view, const QPoint &pos)
+{
+    const QStringList paths = selectedResultPaths(view);
+    if (paths.isEmpty())
+        return;
+
+    QMenu menu(this);
+    QAction *showAction = menu.addAction(tr("Show in Pane"));
+    QAction *openAction = menu.addAction(tr("Open"));
+    menu.addSeparator();
+    QAction *copyPathAction = menu.addAction(paths.size() == 1 ? tr("Copy Path") : tr("Copy Paths"));
+    showAction->setEnabled(paths.size() == 1);
+
+    QAction *chosen = menu.exec(view->viewport()->mapToGlobal(pos));
+    if (chosen == showAction) {
+        emit resultActivated(QFileInfo(paths.first()).absolutePath(), paths.first());
+    } else if (chosen == openAction) {
+        for (const QString &path : paths)
+            QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    } else if (chosen == copyPathAction) {
+        QStringList native;
+        for (const QString &path : paths)
+            native.append(QDir::toNativeSeparators(path));
+        QApplication::clipboard()->setText(native.join(QLatin1Char('\n')));
+    }
 }
 
 void FinderPanel::setInitialRoot(const QString &path)

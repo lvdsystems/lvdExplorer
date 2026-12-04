@@ -62,4 +62,12 @@ Contents get()
     return contents;
 }
 
+void clearIfStill(const QStringList &paths)
+{
+    if (get().paths != paths)
+        return; // something else was copied in the meantime; not ours to clear
+    QApplication::clipboard()->clear();
+    g_lastPaths.clear();
+}
+
 } // namespace FileClipboard

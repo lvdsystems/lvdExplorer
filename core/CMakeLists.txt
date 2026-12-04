@@ -11,6 +11,10 @@ add_library(lvdCore STATIC
     ops/fileophandle.h
     ops/fileoptask.h
     ops/fileoptask.cpp
+    ops/batchrename.h
+    ops/batchrename.cpp
+    ops/fsutil.h
+    ops/fsutil.cpp
     ops/opsengine.h
     ops/opsengine.cpp
     ops/checksumtask.h
@@ -27,6 +31,8 @@ add_library(lvdCore STATIC
     search/searchtask.cpp
     search/searchengine.h
     search/searchengine.cpp
+    search/duplicatefinder.h
+    search/duplicatefinder.cpp
     search/contentmatch.h
     search/contentsearchoptions.h
     search/contentsearchtask.h

@@ -19,6 +19,8 @@ private slots:
     void recentSessionsAreCappedAtTen();
     void removingASessionForgetsItEverywhere();
     void lastSessionNameRoundTrips();
+    void splitterStatesRoundTrip();
+    void rejectsNamesThatAreNotFileNames();
 
 private:
     QString m_markerPath;
@@ -116,6 +118,39 @@ void SessionManagerTest::lastSessionNameRoundTrips()
     QCOMPARE(SessionManager::lastSessionName(), QStringLiteral("work"));
     SessionManager::setLastSessionName(QString());
     QVERIFY(SessionManager::lastSessionName().isEmpty());
+}
+
+void SessionManagerTest::splitterStatesRoundTrip()
+{
+    SessionData data;
+    data.paneLayout = QStringLiteral("4");
+    data.splitterStates = {QByteArray("outer\0state", 11), QByteArray("top"), QByteArray("bottom")};
+    QVERIFY(SessionManager::save(QStringLiteral("split"), data));
+
+    SessionData loaded;
+    QVERIFY(SessionManager::load(QStringLiteral("split"), loaded));
+    QCOMPARE(loaded.splitterStates, data.splitterStates);
+
+    // A session saved before splitter states existed simply has none.
+    SessionData old;
+    QVERIFY(SessionManager::save(QStringLiteral("old"), old));
+    QVERIFY(SessionManager::load(QStringLiteral("old"), loaded));
+    QVERIFY(loaded.splitterStates.isEmpty());
+}
+
+void SessionManagerTest::rejectsNamesThatAreNotFileNames()
+{
+    // The name becomes a file name in the sessions folder: one that could
+    // step outside it must not be saved, loaded or -- above all -- removed.
+    const SessionData data;
+    for (const QString &name : {QStringLiteral("../escape"), QStringLiteral("a/b"), QStringLiteral("a\\b"),
+                                QStringLiteral(".."), QString()}) {
+        QVERIFY2(!SessionManager::isValidName(name), qPrintable(name));
+        QVERIFY(!SessionManager::save(name, data));
+        QVERIFY(!SessionManager::exists(name));
+        QVERIFY(!SessionManager::remove(name));
+    }
+    QVERIFY(SessionManager::isValidName(QStringLiteral("My work session")));
 }
 
 QTEST_GUILESS_MAIN(SessionManagerTest)

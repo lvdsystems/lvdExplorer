@@ -25,8 +25,16 @@ add_library(lvdUi STATIC
     dialogs/checksumdialog.cpp
     dialogs/foldercomparedialog.h
     dialogs/foldercomparedialog.cpp
-    dialogs/shortcuteditordialog.h
-    dialogs/shortcuteditordialog.cpp
+    dialogs/duplicatesdialog.h
+    dialogs/duplicatesdialog.cpp
+    dialogs/settingsdialog.h
+    dialogs/settingsdialog.cpp
+    panels/foldertreepanel.h
+    panels/foldertreepanel.cpp
+    panels/operationspanel.h
+    panels/operationspanel.cpp
+    panels/previewpanel.h
+    panels/previewpanel.cpp
     finder/contentresultsmodel.h
     finder/contentresultsmodel.cpp
     finder/finderpanel.h
@@ -43,6 +51,12 @@ add_library(lvdUi STATIC
     pane/panegridwidget.cpp
     resources/iconfactory.h
     resources/iconfactory.cpp
+    settings/viewsettings.h
+    settings/viewsettings.cpp
+    undo/undomanager.h
+    undo/undomanager.cpp
+    shortcuts/shortcuteditorwidget.h
+    shortcuts/shortcuteditorwidget.cpp
     shortcuts/shortcutmanager.h
     shortcuts/shortcutmanager.cpp
     theme/thememanager.h

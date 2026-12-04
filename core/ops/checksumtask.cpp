@@ -1,5 +1,7 @@
 #include "core/ops/checksumtask.h"
 
+#include "core/ops/fsutil.h"
+
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
@@ -41,7 +43,7 @@ void ChecksumTask::run()
         if (info.isDir()) {
             const QDir baseDir(info.absoluteFilePath());
             const QString folderName = info.fileName();
-            QDirIterator it(info.absoluteFilePath(), QDir::Files | QDir::NoDotAndDotDot,
+            QDirIterator it(info.absoluteFilePath(), FsUtil::kAllFiles,
                              QDirIterator::Subdirectories);
             while (it.hasNext()) {
                 if (m_cancelled->loadRelaxed() != 0) {

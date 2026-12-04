@@ -30,3 +30,7 @@ CMakeLists.txt.user.*
 # OS cruft
 Thumbs.db
 .DS_Store
+
+PLAN.md
+*.log
+benchmark-results.txt

@@ -2,6 +2,7 @@
 
 #include "ui/pane/filepane.h"
 
+#include <QCoreApplication>
 #include <QDataStream>
 #include <QDrag>
 #include <QDragEnterEvent>
@@ -56,7 +57,10 @@ void FileTreeView::startDrag(Qt::DropActions supportedActions)
 
     QByteArray ownerPayload;
     QDataStream stream(&ownerPayload, QIODevice::WriteOnly);
-    stream << reinterpret_cast<quintptr>(m_ownerPane);
+    // The process id travels with the pointer: a drop in *another*
+    // lvdExplorer process sees the same MIME type, and must not treat this
+    // number as an address in its own memory.
+    stream << qint64(QCoreApplication::applicationPid()) << reinterpret_cast<quintptr>(m_ownerPane);
     mimeData->setData(QString::fromLatin1(kSourcePaneMimeType), ownerPayload);
 
     auto *drag = new QDrag(this);
@@ -85,11 +89,13 @@ void FileTreeView::dropEvent(QDropEvent *event)
 
     FilePane *sourcePane = nullptr;
     const QByteArray ownerPayload = event->mimeData()->data(QString::fromLatin1(kSourcePaneMimeType));
-    if (ownerPayload.size() == sizeof(quintptr)) {
+    if (!ownerPayload.isEmpty()) {
         QDataStream stream(ownerPayload);
+        qint64 pid = 0;
         quintptr ptrValue = 0;
-        stream >> ptrValue;
-        sourcePane = reinterpret_cast<FilePane *>(ptrValue);
+        stream >> pid >> ptrValue;
+        if (stream.status() == QDataStream::Ok && pid == QCoreApplication::applicationPid())
+            sourcePane = reinterpret_cast<FilePane *>(ptrValue);
     }
 
     QString destDir = m_ownerPane->currentPath();
